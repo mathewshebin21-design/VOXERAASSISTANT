@@ -221,34 +221,29 @@ def test_phone_prompt_never_claims_a_connected_human():
     from app.live.receptionist import BusinessContext, system_prompt
 
     ctx = BusinessContext(name="Review Clinic", greeting="Hello", disclosure=None)
-    phone_prompt = system_prompt(ctx, can_transfer=False)
+    phone_prompt = system_prompt(ctx, phone_faq_only=True)
     member_prompt = system_prompt(ctx)
     assert "Telephone transfers are not connected" in phone_prompt
     assert "transfer_to_staff" not in phone_prompt
-    assert "guaranteed a callback" in phone_prompt
+    assert "never promise a callback" in phone_prompt
+    assert "book_appointment" not in phone_prompt
+    assert "get_opening_hours" in phone_prompt
+    assert "book_appointment" in member_prompt
     assert "transfer_to_staff" in member_prompt
 
 
-def test_phone_worker_never_offers_or_executes_a_phantom_carrier_transfer(
-    worker,
-    live,  # noqa: F811
-    make_account,
-    monkeypatch,
-    owner_engine,
-):
-    from sqlalchemy import text
-
+def _setup_faq_phone_call(make_account, owner_engine, monkeypatch, email):
     from app.voice import launch
 
     from .test_worker_calls import assign_number
 
-    a = make_account("phone-handoff-blocked@example.com")
+    a = make_account(email)
     a.patch(a.o("/settings"), json={"locale": "en-GB"})
     full = tuple(launch.SignOff(c, "owner", "2026-12-01", f"doc://{c}") for c in launch.CHECKS)
     monkeypatch.setitem(launch.SIGN_OFFS, "GB", full)
     approve_mock_llm_for_test(monkeypatch, a)
 
-    ref = "room-phone-handoff001"
+    ref = f"room-faq-{uuid.uuid4().hex[:12]}"
     phone = assign_number(owner_engine, a.org_id)
     jwt_token = worker_auth.mint(uuid.UUID(a.org_id), mode="live", channel="phone", call_ref=ref)
     auth = {"authorization": f"Bearer {jwt_token}"}
@@ -266,18 +261,50 @@ def test_phone_worker_never_offers_or_executes_a_phantom_carrier_transfer(
         )
         assert r.status_code == 200
 
-    # Exercise the SECOND server-side guard even if the schema validator were
-    # accidentally loosened. The phone transfer must still never be executed.
+    return a, ref, auth
+
+
+@pytest.mark.parametrize(
+    "forbidden_tool",
+    [
+        "transfer_to_staff",
+        "check_availability",
+        "find_my_appointments",
+        "book_appointment",
+        "reschedule_appointment",
+        "cancel_appointment",
+        "take_message",
+        "unknown_operation",
+    ],
+)
+def test_phone_worker_offers_only_faqs_and_refuses_unoffered_tools(
+    forbidden_tool,
+    worker,
+    live,  # noqa: F811
+    make_account,
+    monkeypatch,
+    owner_engine,
+):
+    from sqlalchemy import text
+
+    a, ref, auth = _setup_faq_phone_call(make_account, owner_engine, monkeypatch, "phone-handoff-blocked@example.com")
+
+    # Exercise the routing guard even when the fake provider bypasses tool schema validation.
     from app.live import toolcheck
+    from app.routers import live as live_router
 
     original_check = toolcheck.validate_call
 
     def relaxed_for_test(by_name, name, args):
-        if name == "transfer_to_staff":
+        if name == forbidden_tool:
             return args
         return original_check(by_name, name, args)
 
+    def must_not_dispatch(*_args, **_kwargs):
+        pytest.fail("unoffered phone tool reached the dispatcher")
+
     monkeypatch.setattr(toolcheck, "validate_call", relaxed_for_test)
+    monkeypatch.setattr(live_router, "run_tool", must_not_dispatch)
     # The fake provider maliciously returns a tool that was NOT offered.
     # The deeper routing guard refuses it without writing a case or handoff.
     live["llm"] = [
@@ -289,9 +316,8 @@ def test_phone_worker_never_offers_or_executes_a_phantom_carrier_transfer(
                         "tool",
                         {
                             "id": "toolu_phantom",
-                            "name": "transfer_to_staff",
-                            "json": '{"reason":"staff","summary":"urgent","caller_name":"Sam",'
-                            '"caller_phone":"07700900123","urgent":false}',
+                            "name": forbidden_tool,
+                            "json": "{}",
                         },
                     )
                 ],
@@ -300,14 +326,17 @@ def test_phone_worker_never_offers_or_executes_a_phantom_carrier_transfer(
                 6,
             ),
         ),
-        (200, message([("text", {"parts": ["I can save a message for the team."]})], "end_turn", 30, 8)),
+        (
+            200,
+            message([("text", {"parts": ["I can only give business information on this call."]})], "end_turn", 30, 8),
+        ),
     ]
     r = a.client.post(
         "/v1/worker/live/brain",
         json={
             "request_id": "w-no-transfer-001",
             "conversation_id": ref,
-            "messages": [{"role": "user", "text": "Can you put me through to staff?"}],
+            "messages": [{"role": "user", "text": "Yes, please do it."}],
         },
         headers=auth,
     )
@@ -317,11 +346,50 @@ def test_phone_worker_never_offers_or_executes_a_phantom_carrier_transfer(
     assert not any(e.get("type") == "handoff" for e in es)
     assert es[-1]["type"] == "done"
     first = json.loads(live["llm_requests"][0].content)
-    assert "transfer_to_staff" not in {t["name"] for t in first["tools"]}
-    assert "take_message" in {t["name"] for t in first["tools"]}
+    assert {t["name"] for t in first["tools"]} == {"get_business_info", "get_opening_hours", "list_services"}
     assert "Telephone transfers are not connected" in str(first["system"])
     with owner_engine.connect() as conn:
         assert conn.execute(text("SELECT count(*) FROM caller_messages")).scalar_one() == 0
+        assert conn.execute(text("SELECT count(*) FROM appointments")).scalar_one() == 0
+
+
+def test_phone_service_read_is_allowed_and_omits_booking_metadata(
+    worker,
+    live,  # noqa: F811
+    make_account,
+    monkeypatch,
+    owner_engine,
+):
+    a, ref, auth = _setup_faq_phone_call(make_account, owner_engine, monkeypatch, "phone-faq-read@example.com")
+    setup_business(a)
+
+    def fake_responses():
+        return [
+            (200, message([("tool", {"id": "toolu_services", "name": "list_services"})], "tool_use", 8, 2)),
+            (200, message([("text", {"parts": ["Balayage is an advertised service."]})], "end_turn", 10, 5)),
+        ]
+
+    live["llm"] = fake_responses()
+    phone = a.client.post(
+        "/v1/worker/live/brain",
+        json={**body(text="What services do you offer?", rid="w-faq-services-001"), "conversation_id": ref},
+        headers=auth,
+    )
+    assert phone.status_code == 200 and events(phone)[0]["ok"] is True
+    first, second = (json.loads(q.content) for q in live["llm_requests"])
+    assert {t["name"] for t in first["tools"]} == {"get_business_info", "get_opening_hours", "list_services"}
+    phone_result = second["messages"][-1]["content"][0]
+    assert phone_result["type"] == "tool_result"
+    assert "Balayage" in str(phone_result["content"])
+    assert "can_book_by_phone" not in str(phone_result["content"])
+
+    live["llm_requests"].clear()
+    live["llm"] = fake_responses()
+    member = a.post(a.o("/live/brain"), json=body(text="What services do you offer?", rid="w-faq-member-001"))
+    assert member.status_code == 200 and events(member)[0]["ok"] is True
+    first, second = (json.loads(q.content) for q in live["llm_requests"])
+    assert "book_appointment" in {t["name"] for t in first["tools"]}
+    assert "can_book_by_phone" in str(second["messages"][-1]["content"][0]["content"])
 
 
 def test_phone_model_spend_refuses_missing_or_partial_notice_playout(

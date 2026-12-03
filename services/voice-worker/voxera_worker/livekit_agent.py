@@ -169,7 +169,10 @@ async def entrypoint(ctx: JobContext) -> None:
         return
     brain = BrainClient(api, "", tokens, worker=True)
     call = CallSession(
-        brain, language=LanguageGate(accepted=accepted, current=default), recorder=CallRecorder(api, tokens)
+        brain,
+        language=LanguageGate(accepted=accepted, current=default),
+        recorder=CallRecorder(api, tokens),
+        allow_message_fallback=not is_phone(caller),
     )
     if ref is not None:
         call.conversation_id = ref  # phone brain turn must match the signed call reference

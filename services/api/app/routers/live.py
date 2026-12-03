@@ -28,7 +28,7 @@ from ..deps import DB, OrgContext, require
 from ..live import budget as budget_mod
 from ..live import providers, setup_agent, toolcheck
 from ..live.budget import budget
-from ..live.receptionist import CLOCK_LINE, TOOLS, Turn, load_context, run_tool, system_prompt
+from ..live.receptionist import CLOCK_LINE, PHONE_PILOT_FAQ_TOOLS, TOOLS, Turn, load_context, run_tool, system_prompt
 from ..models import Call, UsageKind
 from ..permissions import Perm, has_perm
 from ..schemas import Strict
@@ -230,7 +230,7 @@ def worker_brain(body: BrainIn, worker: Annotated[WorkerContext, Depends(worker_
             status.HTTP_403_FORBIDDEN,
             "Language-model inference is not approved for this workspace",
         ) from None
-    return _brain(body, worker.org_id, None, db, can_transfer=worker.channel != "phone")
+    return _brain(body, worker.org_id, None, db, phone_faq_only=worker.channel == "phone")
 
 
 def _brain(
@@ -239,7 +239,7 @@ def _brain(
     user_id: uuid.UUID | None,
     db: Session,
     *,
-    can_transfer: bool = True,
+    phone_faq_only: bool = False,
 ) -> StreamingResponse:
     if not _llm_ready():
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "No language-model provider key is configured")
@@ -258,24 +258,38 @@ def _brain(
         msgs.insert(0, {"role": "user", "content": "(The call has just connected.)"})
 
     turn = Turn(org_id, body.conversation_id or body.request_id, body.messages[-1].text)
-    read_only = {"get_business_info", "get_opening_hours", "list_services"}
+    read_only = PHONE_PILOT_FAQ_TOOLS
+    if phone_faq_only:
+        tools = [
+            {**tool, "description": "Active services, duration, published price, and patch-test requirements."}
+            if tool["name"] == "list_services"
+            else tool
+            for tool in TOOLS
+            if tool["name"] in PHONE_PILOT_FAQ_TOOLS
+        ]
+    else:
+        tools = TOOLS
+    offered = frozenset(tool["name"] for tool in tools)
 
     def run(tdb, name, args):
-        # Staff assignment is not a connected SIP/carrier transfer. Even a
-        # malformed/hallucinated tool call must never mark it as completed.
-        if not can_transfer and name == "transfer_to_staff":
-            out = json.dumps({"error": "Telephone transfer is not connected. Offer to save a message."})
-            return False, out, "telephone transfer unavailable"
+        if phone_faq_only and name not in offered:
+            out = json.dumps({"error": "This telephone session supports business information only."})
+            return False, out, "telephone tool unavailable"
         ok, out = run_tool(tdb, bctx, turn, name, args)
+        if phone_faq_only and ok and name == "list_services":
+            rows = json.loads(out)
+            out = json.dumps(
+                [{key: value for key, value in row.items() if key != "can_book_by_phone"} for row in rows],
+                ensure_ascii=False,
+            )
         return ok, out, ("workspace data returned" if ok and name in read_only else out[:300])
 
     def after() -> Iterator[str]:
-        if turn.handoff:
+        if not phone_faq_only and turn.handoff:
             h = turn.handoff
             yield _sse({"type": "handoff", "outcome": h.outcome, "staff": h.staff_name, "case": str(h.case.id)[:8]})
 
-    system = system_prompt(bctx, can_transfer=can_transfer)
-    tools = TOOLS if can_transfer else [t for t in TOOLS if t["name"] != "transfer_to_staff"]
+    system = system_prompt(bctx, phone_faq_only=phone_faq_only)
     if body.language is not None:
         if body.language not in LANGUAGES:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Unknown language")

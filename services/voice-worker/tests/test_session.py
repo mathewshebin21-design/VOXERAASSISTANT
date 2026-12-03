@@ -12,6 +12,8 @@ from voxera_worker.session import (
     FILLER,
     MESSAGE_DONE,
     MESSAGE_START,
+    PHONE_NO_MESSAGE,
+    PHONE_RECOVERY,
     RECOVERY,
     CallSession,
     LanguageGate,
@@ -107,6 +109,20 @@ async def test_two_failures_switch_to_deterministic_message_taking():
     assert "team can call you back" not in MESSAGE_START.lower()
     assert "passed that on" not in MESSAGE_DONE.lower()
     assert len(fb.requests) == 2  # the brain is not called again in message mode
+
+
+def test_phone_faq_failure_closes_without_collecting_contact_details():
+    async def exercise():
+        fb = FakeBrain([(500, [], 0, 0), (500, [], 0, 0)])
+        session = CallSession(fb.client(), allow_message_fallback=False)
+        assert await say(session, "Hi") == PHONE_RECOVERY
+        assert await say(session, "Hello?") == PHONE_NO_MESSAGE
+        assert await say(session, "No response?") == PHONE_NO_MESSAGE
+        assert session.closed and session.close_reason == "telephone FAQ fallback unavailable"
+        assert not session.message_mode and not session.message and not session.message_saved
+        assert len(fb.requests) == 2
+
+    asyncio.run(exercise())
 
 
 async def test_a_success_resets_the_failure_count():

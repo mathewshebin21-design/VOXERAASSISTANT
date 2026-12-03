@@ -90,7 +90,9 @@ def test_billing_postflight_rejects_unenforced_quota_check_on_pg18(owner_engine)
         if conn.dialect.server_version_info < (18,):
             pytest.skip("NOT ENFORCED constraints require PostgreSQL 18")
         conn.exec_driver_sql(
-            "ALTER TABLE public.billing_quota_periods ALTER CONSTRAINT ck_billing_quota_within_limit NOT ENFORCED"
+            "ALTER TABLE public.billing_quota_periods DROP CONSTRAINT ck_billing_quota_within_limit, "
+            "ADD CONSTRAINT ck_billing_quota_within_limit "
+            "CHECK (consumed_units + reserved_units <= limit_units) NOT ENFORCED"
         )
         checks = billing_checks(conn, "0016", True)
         assert ("billing_quota_periods: validated check expression 2", False, "") in checks

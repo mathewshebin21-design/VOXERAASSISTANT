@@ -38,6 +38,8 @@ MESSAGE_START = (
     "but I can't confirm they'll reach the team. Could I take your name, please?"
 )
 MESSAGE_STEPS = ("And the best number to reach you on?", "And briefly, what is it about?")
+PHONE_RECOVERY = "Sorry, I can’t confirm that answer. Please don’t share personal details on this call."
+PHONE_NO_MESSAGE = "I'm sorry, I can't continue or take a message on this call. Please contact the business directly."
 MESSAGE_DONE = (
     "Thank you. I can't confirm the team received your message. "
     "Please contact the business directly if you need a response."
@@ -105,6 +107,7 @@ class CallSession:
         turn_deadline: float = 12.0,
         max_failures: int = 2,
         max_call_seconds: float = 15 * 60,
+        allow_message_fallback: bool = True,
         on_handoff: Callable[[dict], None] | None = None,
         recorder: CallRecorder | None = None,
         clock: Callable[[], float] = time.monotonic,
@@ -113,6 +116,7 @@ class CallSession:
         self.language = language or LanguageGate()
         self.filler_after, self.turn_deadline = filler_after, turn_deadline
         self.max_failures, self.max_call_seconds = max_failures, max_call_seconds
+        self.allow_message_fallback = allow_message_fallback
         self.on_handoff = on_handoff
         self.recorder = recorder
         self.clock = clock
@@ -140,7 +144,11 @@ class CallSession:
         try:
             if self.closed:
                 rec.outcome = "closed"
-                yield await self._say(rec, ENDED if self.close_reason == "credential mismatch" else CLOSING)
+                ending = {
+                    "credential mismatch": ENDED,
+                    "telephone FAQ fallback unavailable": PHONE_NO_MESSAGE,
+                }.get(self.close_reason, CLOSING)
+                yield await self._say(rec, ending)
                 return
             if self.clock() - self.started > self.max_call_seconds:
                 self.closed, self.close_reason, rec.outcome = True, "time limit reached", "closed"
@@ -224,10 +232,14 @@ class CallSession:
             self.history.pop()  # the brain never answered this caller turn; keep history consistent
             self.failures += 1
             if self.failures >= self.max_failures:
+                if not self.allow_message_fallback:
+                    self.closed, self.close_reason = True, "telephone FAQ fallback unavailable"
+                    yield await self._say(rec, PHONE_NO_MESSAGE)
+                    return
                 self.message_mode = True
                 yield await self._say(rec, MESSAGE_START)
             else:
-                yield await self._say(rec, RECOVERY)
+                yield await self._say(rec, RECOVERY if self.allow_message_fallback else PHONE_RECOVERY)
         finally:
             task.cancel()
 
