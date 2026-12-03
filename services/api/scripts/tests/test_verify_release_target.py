@@ -58,3 +58,6 @@ def test_checked_expression_preserves_operators_grouping_and_literal():
     assert _billing_constraint_matches(DIGEST_CHECK, DIGEST_CHECK)
     assert not _billing_constraint_matches(DIGEST_CHECK.replace("0-9a-f", "0-9 a-f"), DIGEST_CHECK)
     assert not _billing_constraint_matches("true", DIGEST_CHECK)
+    cap = QUOTA_CHECKS["billing_quota_periods"][1]
+    assert _billing_constraint_matches("(consumed_units + reserved_units) <= limit_units", cap)
+    assert not _billing_constraint_matches("consumed_units + reserved_units < limit_units", cap)

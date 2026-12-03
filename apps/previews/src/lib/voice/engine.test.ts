@@ -200,7 +200,7 @@ describe("VoiceSession", () => {
 
   it("brain timeout → recovery line; repeated failures switch to the fallback brain", async () => {
     const faults: Faults = { brain: "hang", tts: false };
-    const { s, tts, turns, notices } = setup({ brain: faultyBrain(scripted(10), () => faults), fallbackBrain: new MessageTakerBrain(), config: { brainFirstChunkTimeoutMs: 1000 } });
+    const { s, tts, turns, notices, events } = setup({ brain: faultyBrain(scripted(10), () => faults), fallbackBrain: new MessageTakerBrain(), config: { brainFirstChunkTimeoutMs: 1000 } });
     s.start(); await run(500);
     s.typed("hello?");
     await run(4000);
@@ -213,6 +213,31 @@ describe("VoiceSession", () => {
     s.typed("book me in");
     await run(4000);
     expect(tts.spoken.join(" ")).toContain("can't check bookings");
+    s.typed("sample note with an invented contact");
+    await run(4000);
+    expect(tts.spoken.at(-1)).toMatch(/nothing was sent and no callback was arranged/i);
+    expect(tts.spoken.join(" ")).not.toMatch(/will call you back|passed that on/i);
+    expect(events.filter((e) => e.type === "tool")).toEqual([
+      { type: "tool", name: "take_message", args: { simulated: true }, ok: true, result: "Practice message stage completed; nothing sent" },
+    ]);
+    expect(events.some((e) => e.type === "handoff")).toBe(false);
+  });
+
+  it("does not imply a retry is safe when the stream fails after a tool outcome", async () => {
+    const brain: BrainAdapter = {
+      ...scripted(20),
+      async *respond() {
+        yield { type: "tool", name: "take_message", args: {}, ok: true, result: "fictional receipt" };
+        throw new ProviderError("brain", "stream disconnected", false);
+      },
+    };
+    const { s, tts, events } = setup({ brain });
+    s.start();
+    await run(1000);
+    s.typed("request a callback");
+    await run(4000);
+    expect(events).toContainEqual(expect.objectContaining({ type: "tool", name: "take_message", ok: true }));
+    expect(tts.spoken.at(-1)).toContain("check its status before trying again");
   });
 
   it("TTS failure switches to the fallback voice without losing the reply", async () => {

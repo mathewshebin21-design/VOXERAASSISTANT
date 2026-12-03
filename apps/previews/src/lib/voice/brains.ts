@@ -43,10 +43,10 @@ export class MessageTakerBrain implements BrainAdapter {
   readonly costPerMinGbp = 0;
   private asked = false;
   reset() { this.asked = false; }
-  async *greet(): AsyncIterable<BrainChunk> { yield { type: "text", text: "Hello, I'm the AI receptionist. I can take a message for the team." }; }
-  async *respond(text: string): AsyncIterable<BrainChunk> {
-    if (!this.asked) { this.asked = true; yield { type: "text", text: "I can't check bookings right now, but I'll pass your message on. What's your name and the best number to call you back?" }; return; }
-    yield { type: "tool", name: "take_message", args: { message: text.slice(0, 200) }, ok: true, result: "Message saved for the team (simulated)" };
-    yield { type: "text", text: "Thanks — I've passed that on and someone will call you back as soon as they can." };
+  async *greet(): AsyncIterable<BrainChunk> { yield { type: "text", text: "This is a practice receptionist. You can leave a fictional message, but nothing will be sent." }; }
+  async *respond(): AsyncIterable<BrainChunk> {
+    if (!this.asked) { this.asked = true; yield { type: "text", text: "I can't check bookings right now. In this demo, you can leave a fictional message. Please don't share personal details." }; return; }
+    yield { type: "tool", name: "take_message", args: { simulated: true }, ok: true, result: "Practice message stage completed; nothing sent" };
+    yield { type: "text", text: "Thanks. This was a practice message. Nothing was sent and no callback was arranged." };
   }
 }

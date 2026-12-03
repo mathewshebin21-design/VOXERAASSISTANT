@@ -8,7 +8,14 @@ def test_billing_postflight_accepts_migrated_head(owner_engine):
     with owner_engine.connect() as conn:
         checks = billing_checks(conn, "0016", True)
         assert len(checks) >= 50
-        assert not [name for name, ok, _ in checks if not ok]
+        failures = [name for name, ok, _ in checks if not ok]
+        actual_check_expressions = conn.execute(
+            text(
+                "SELECT conname, pg_get_expr(conbin, conrelid, true) FROM pg_constraint "
+                "WHERE conrelid = 'public.billing_quota_periods'::regclass AND contype = 'c'"
+            )
+        ).all()
+        assert not failures, (failures, actual_check_expressions)
 
 
 @pytest.mark.parametrize(

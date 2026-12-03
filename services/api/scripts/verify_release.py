@@ -67,6 +67,10 @@ def _pg_expression_tokens(source: str) -> tuple[str, ...]:
 def _billing_constraint_matches(source: str, expected: str) -> bool:
     if _pg_expression_tokens(source) == _pg_expression_tokens(expected):
         return True
+    if expected == QUOTA_CHECKS["billing_quota_periods"][1]:
+        return _pg_expression_tokens(source) == _pg_expression_tokens(
+            "(consumed_units + reserved_units) <= limit_units"
+        )
     # Accept explicit parentheses around just the AND clause, never around an altered OR grouping.
     if expected == QUOTA_CHECKS["billing_quota_reservations"][1]:
         return _pg_expression_tokens(source) == _pg_expression_tokens(

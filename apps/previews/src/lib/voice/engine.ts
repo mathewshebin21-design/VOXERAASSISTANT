@@ -40,7 +40,7 @@ export interface SessionDeps {
   config?: Partial<SessionConfig>;
 }
 
-export const RECOVERY_LINE = "Sorry, I'm having a problem on my side. I can take a message and have the team call you back — or you can try again in a moment.";
+export const RECOVERY_LINE = "Sorry, I'm having trouble responding. I can't confirm the outcome. If you requested a booking or message, check its status before trying again.";
 const STILL_THERE = "Are you still there? Take your time — I'm listening.";
 const GOODBYE = "I haven't heard anything for a while, so I'll end the call now. Please ring back any time. Goodbye.";
 

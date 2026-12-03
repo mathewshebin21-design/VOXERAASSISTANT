@@ -78,12 +78,23 @@ def test_only_explicit_permission_denial_proves_access_is_blocked(monkeypatch, e
             return False
 
         def execute(self, statement):
-            if str(statement) == "SELECT current_user":
+            query = str(statement)
+            if query.startswith("SELECT current_user, current_database()"):
+                return self
+            if query.startswith("SELECT has_schema_privilege"):
+                return self
+            if query == "SELECT current_user":
                 return self
             raise error
 
+        def one(self):
+            return (verify_release.APP_ROLE, "voxera_test", "on")
+
         def scalar(self):
             return verify_release.APP_ROLE
+
+        def scalar_one(self):
+            return True
 
         def rollback(self):
             self.rolled_back = True
@@ -95,7 +106,7 @@ def test_only_explicit_permission_denial_proves_access_is_blocked(monkeypatch, e
             return connection
 
     monkeypatch.setattr(verify_release, "_engine", lambda url: Engine())
-    results = verify_release.runtime_checks("unused", ["workspace_settings"])
+    results = verify_release.runtime_checks(os.environ["VOXERA_DATABASE_URL"], ["workspace_settings"])
     assert results[-1][1] is expected
     assert connection.rolled_back
     assert "private detail" not in str(results)
