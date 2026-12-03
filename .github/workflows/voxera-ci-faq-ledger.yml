@@ -1,0 +1,64 @@
+name: VOXERA dormant FAQ ledger fixture
+on:
+  push:
+    branches: [codex/voxera-ci-only-db-20261203]
+    paths:
+      - .github/workflows/voxera-ci-faq-ledger.yml
+      - qa/faq-ledger/**
+permissions:
+  contents: read
+jobs:
+  ledger:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/codex/voxera-ci-only-db-20261203'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [16, 18]
+    services:
+      fixture:
+        image: postgres:${{ matrix.pg }}
+        env:
+          POSTGRES_PASSWORD: postgres-ci-only
+        ports: ['5432/tcp']
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prove isolation and verify the dormant fixture
+        shell: bash
+        env:
+          SIDECAR_PORT: ${{ job.services.fixture.ports[5432] }}
+          EXPECTED_MAJOR: ${{ matrix.pg }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          for path in ("services/api/vercel.json", "apps/previews/vercel.json"):
+              settings = json.loads(Path(path).read_text())
+              assert settings["git"]["deploymentEnabled"]["codex/voxera-ci-only-db-20261203"] is False
+          PY
+          [[ "$SIDECAR_PORT" =~ ^[0-9]{1,5}$ ]]
+          command -v psql
+          client() {
+            env -i PATH="$PATH" PGPASSWORD=postgres-ci-only \
+              psql -X --no-password -v ON_ERROR_STOP=1 -h 127.0.0.1 -p "$SIDECAR_PORT" -U postgres "$@"
+          }
+          expected="postgres|postgres|postgres|$EXPECTED_MAJOR|true"
+          actual="$(client -d postgres -XAt -c "
+              select current_database(), session_user, current_user,
+                     current_setting('server_version_num')::int / 10000,
+                     (select count(*) = 0 from pg_roles where
+                         rolname in ('faq_fixture_owner','voxera_app'))::text")"
+          test "$actual" = "$expected"
+          client -d postgres <<'SQL'
+          CREATE ROLE faq_fixture_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
+          CREATE ROLE voxera_app NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
+          CREATE DATABASE voxera_faq_ledger_fixture OWNER faq_fixture_owner TEMPLATE template0;
+          SQL
+          client -d voxera_faq_ledger_fixture -f qa/faq-ledger/verify.sql
