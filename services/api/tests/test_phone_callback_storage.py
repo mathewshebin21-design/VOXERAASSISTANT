@@ -162,7 +162,8 @@ def test_actual_sql_rejection_rolls_back_and_keeps_bound_fields_out_of_engine_lo
             "ALTER TABLE phone_callback_receipts ADD CONSTRAINT ck_fixture_receipt_fault CHECK (false) NOT VALID"
         )
     try:
-        with quiet_app_engine.begin() as conn, caplog.at_level(logging.INFO, logger="sqlalchemy.engine"):
+        # SQLAlchemy takes the logging decision at connection checkout.
+        with caplog.at_level(logging.INFO, logger="sqlalchemy.engine"), quiet_app_engine.begin() as conn:
             _scope(conn, proof.organization_id)
             with pytest.raises(callbacks.CallbackPersistenceError, match="Callback persistence failed"):
                 callbacks.store_phone_callback(conn, proof)

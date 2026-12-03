@@ -44,3 +44,4 @@ jobs:
           scripts/tests/test_phone_faq.py
           scripts/tests/test_phone_faq_publication.py
           tests/test_phone_callback_storage.py
+          scripts/tests/test_phone_callback_attestation.py
