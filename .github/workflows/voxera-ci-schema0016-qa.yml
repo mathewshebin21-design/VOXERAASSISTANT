@@ -1,0 +1,97 @@
+name: VOXERA pinned schema 0016 QA only
+on:
+  push:
+    branches: [codex/voxera-ci-only-db-20261203]
+    paths: [.github/workflows/voxera-ci-schema0016-qa.yml]
+permissions:
+  contents: read
+concurrency:
+  group: voxera-pinned-0016-qa-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  qa:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/codex/voxera-ci-only-db-20261203'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [16, 18]
+    services:
+      pg:
+        image: postgres:${{ matrix.pg }}
+        env:
+          POSTGRES_PASSWORD: postgres-ci-only
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: a1c8b33a03602f88ff82a224e6050f427f334641
+          path: baseline
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: c36ce8c8e7912bb35a99938da5fed56243ad3881
+          path: overlay
+          persist-credentials: false
+      - name: Apply and verify the exact offline overlay
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C baseline rev-parse HEAD)" = a1c8b33a03602f88ff82a224e6050f427f334641
+          test "$(git -C overlay rev-parse HEAD)" = c36ce8c8e7912bb35a99938da5fed56243ad3881
+          paths=(
+            services/api/scripts/verify_release.py
+            services/api/scripts/tests/test_verify_release_target.py
+            services/api/tests/test_verify_release.py
+            services/api/tests/test_release_billing_postflight.py
+            services/api/tests/test_billing_tenant_currency_acceptance.py
+          )
+          for f in "${paths[@]}"; do
+            test "$(git -C overlay ls-tree HEAD -- "$f" | cut -d' ' -f1)" = 100644
+            test ! -L "baseline/$f"
+            mkdir -p "$(dirname "baseline/$f")"
+            git -C overlay show "HEAD:$f" > "baseline/$f"
+            cmp "baseline/$f" "overlay/$f"
+          done
+          diff -u <(printf '%s\n' "${paths[@]}" | LC_ALL=C sort) \
+            <({ git -C baseline diff --name-only HEAD; git -C baseline ls-files --others --exclude-standard; } | LC_ALL=C sort)
+          git -C baseline diff --exit-code HEAD -- services/api/migrations
+      - name: Install frozen toolchain and prove one Alembic head
+        working-directory: baseline/services/api
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/voxera-uv"
+          "$RUNNER_TEMP/voxera-uv/bin/python" -m pip install --disable-pip-version-check 'uv==0.11.32'
+          "$RUNNER_TEMP/voxera-uv/bin/uv" sync --frozen --python 3.12
+          .venv/bin/python -c 'from alembic.config import Config; from alembic.script import ScriptDirectory; assert ScriptDirectory.from_config(Config("alembic.ini")).get_heads() == ["0016"]'
+      - name: Bootstrap and verify the disposable database
+        working-directory: baseline/services/api
+        shell: bash
+        env:
+          PG_MAJOR: ${{ matrix.pg }}
+        run: |
+          set -euo pipefail
+          PGPASSWORD=postgres-ci-only psql -X -h 127.0.0.1 -p 5432 -U postgres -d postgres -v ON_ERROR_STOP=1 -f deploy/init-roles.sql
+          for role in voxera_owner voxera_app; do
+            case "$role" in voxera_owner) pass=owner-dev-only;; voxera_app) pass=app-dev-only;; esac
+            actual=$(PGPASSWORD="$pass" psql -XAt -h 127.0.0.1 -p 5432 -U "$role" -d voxera_test -v ON_ERROR_STOP=1 \
+              -c "select current_database(), session_user, current_setting('server_version_num')::int / 10000")
+            test "$actual" = "voxera_test|$role|$PG_MAJOR"
+          done
+      - name: Run the pinned verifier and synthetic acceptance
+        working-directory: baseline/services/api
+        shell: bash
+        env:
+          VOXERA_ENV: test
+          VOXERA_JWT_SECRET: fictional-ci-test-secret-at-least-32-characters
+          VOXERA_DATABASE_URL: postgresql+psycopg://voxera_app:app-dev-only@127.0.0.1:5432/voxera_test
+          VOXERA_MIGRATION_DATABASE_URL: postgresql+psycopg://voxera_owner:owner-dev-only@127.0.0.1:5432/voxera_test
+        run: |
+          env -u DATABASE_URL -u DIRECT_URL -u NEON_DATABASE_URL \
+            .venv/bin/pytest -q scripts/tests/test_verify_release_target.py tests/test_verify_release.py \
+            tests/test_release_billing_postflight.py tests/test_billing_tenant_currency_acceptance.py
