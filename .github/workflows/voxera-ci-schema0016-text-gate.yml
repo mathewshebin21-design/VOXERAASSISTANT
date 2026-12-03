@@ -92,7 +92,7 @@ jobs:
               apps/previews/next.config.mjs|apps/previews/src/*|services/api/app/*|qa/check_text_scope.py|qa/check_text_scope_web.mjs|qa/check_text_scope_paired.mjs) ;;
               *) exit 1 ;;
             esac
-            [[ "$path" != *..* && ! -L "baseline/$path" ]]
+            [[ "/$path/" != *"/../"* && "/$path/" != *"/./"* && ! -L "baseline/$path" ]]
           done < "$inputs/paths.sha256"
           git -C baseline apply --check --whitespace=error "$inputs/restricted-cut.patch"
           git -C baseline apply --whitespace=error "$inputs/restricted-cut.patch"
