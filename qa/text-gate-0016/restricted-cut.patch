@@ -1,0 +1,1578 @@
+diff --git a/apps/previews/next.config.mjs b/apps/previews/next.config.mjs
+--- a/apps/previews/next.config.mjs
++++ b/apps/previews/next.config.mjs
+@@ -2,5 +2,8 @@
+ const nextConfig = {
+   reactStrictMode: true,
+   poweredByHeader: false,
++  async headers() {
++    return [{ source: "/:path*", headers: [{ key: "Permissions-Policy", value: "microphone=(), camera=()" }] }];
++  },
+ };
+ export default nextConfig;
+diff --git a/apps/previews/src/app/api/v1/[...path]/route.ts b/apps/previews/src/app/api/v1/[...path]/route.ts
+--- a/apps/previews/src/app/api/v1/[...path]/route.ts
++++ b/apps/previews/src/app/api/v1/[...path]/route.ts
+@@ -1,5 +1,7 @@
+ import { NextRequest, NextResponse } from "next/server";
+ import { ACCESS_COOKIE, API_URL, REFRESH_COOKIE, clearSessionCookies, csrfOk, refreshOnce, setSessionCookies, type Tokens } from "@/lib/server/session";
++
++import { restrictedTextProxyPath } from "@/lib/server/text-scope";
+ 
+ export const dynamic = "force-dynamic";
+ 
+@@ -9,7 +11,7 @@
+ async function handle(req: NextRequest, { params }: { params: Promise<{ path: string[] }> }) {
+   const { path } = await params;
+   const sub = path.join("/");
+-  if (!ALLOWED.test(sub) || path.some((p) => p === ".." || p === ".")) return NextResponse.json({ detail: "Not found" }, { status: 404 });
++  if (!ALLOWED.test(sub) || restrictedTextProxyPath(req.method, path)) return NextResponse.json({ detail: "Not found" }, { status: 404 });
+   if (!csrfOk(req)) return NextResponse.json({ detail: "CSRF check failed" }, { status: 403 });
+ 
+   const body = ["GET", "HEAD"].includes(req.method) ? undefined : await req.text();
+diff --git a/apps/previews/src/app/atelier/page.tsx b/apps/previews/src/app/atelier/page.tsx
+--- a/apps/previews/src/app/atelier/page.tsx
++++ b/apps/previews/src/app/atelier/page.tsx
+@@ -46,7 +46,7 @@
+           <div className="flex flex-wrap items-start gap-3">
+             <Link href="/atelier/sign-in" className="inline-flex items-center gap-2 rounded-full bg-atl-ink px-6 py-3 text-atl-paper hover:bg-atl-ink/85">Sign in or open your studio <ArrowUpRight size={16} /></Link>
+             <button onClick={() => { exploreDemo(); router.push("/atelier/studio"); }} className="inline-flex items-center gap-2 rounded-full bg-atl-champ/15 px-6 py-3 text-atl-champdeep hover:bg-atl-champ/25">Explore with demo data</button>
+-            <Link href="/atelier/studio/rehearse" className="inline-flex items-center gap-2 rounded-full border border-atl-ink/20 px-6 py-3 hover:border-atl-champdeep">Hear a rehearsal</Link>
++            <Link href="/flow/app/studio" className="inline-flex items-center gap-2 rounded-full border border-atl-ink/20 px-6 py-3 hover:border-atl-champdeep">Open text testing</Link>
+           </div>
+         </div>
+       </section>
+diff --git a/apps/previews/src/app/atelier/studio/create/page.tsx b/apps/previews/src/app/atelier/studio/create/page.tsx
+--- a/apps/previews/src/app/atelier/studio/create/page.tsx
++++ b/apps/previews/src/app/atelier/studio/create/page.tsx
+@@ -103,7 +103,7 @@
+         <Button variant="quiet" onClick={w.back} disabled={w.step === 0}><ArrowLeft size={16} /> Back</Button>
+         {w.step < w.steps.length - 1
+           ? <Button onClick={w.next} disabled={!w.canNext}>Continue <ArrowRight size={16} /></Button>
+-          : <Button onClick={() => { w.finish(); router.push("/atelier/studio/rehearse"); }}>Save and rehearse</Button>}
++          : <Button onClick={() => { w.finish(); router.push("/flow/app/studio"); }}>Save and rehearse</Button>}
+       </div>
+       <section className="mt-16 border-t border-atl-line pt-10">
+         <div className="flex items-baseline justify-between gap-4"><h2 className="font-serif text-2xl">Your conversation map, so far</h2><span className="text-sm text-atl-soft">{UNLOCK.slice(0, w.step + 1).flat().length} of 15 steps</span></div>
+diff --git a/apps/previews/src/app/atelier/studio/flow/page.tsx b/apps/previews/src/app/atelier/studio/flow/page.tsx
+--- a/apps/previews/src/app/atelier/studio/flow/page.tsx
++++ b/apps/previews/src/app/atelier/studio/flow/page.tsx
+@@ -70,7 +70,7 @@
+                   </dl>
+                 </div>
+               )}
+-              <Link href="/atelier/studio/rehearse" className="block"><Button variant="outline" className="w-full"><Play size={14} /> Rehearse this</Button></Link>
++              <Link href="/flow/app/studio" className="block"><Button variant="outline" className="w-full"><Play size={14} /> Rehearse this</Button></Link>
+             </div>
+           </Card>
+           <Card className="p-7">
+diff --git a/apps/previews/src/app/atelier/studio/rehearse/page.tsx b/apps/previews/src/app/atelier/studio/rehearse/page.tsx
+--- a/apps/previews/src/app/atelier/studio/rehearse/page.tsx
++++ b/apps/previews/src/app/atelier/studio/rehearse/page.tsx
+@@ -1,141 +1,6 @@
+-"use client";
++import { notFound } from "next/navigation";
+ 
+-import { clsx } from "clsx";
+-import { motion } from "framer-motion";
+-import { Mic, PhoneCall, PhoneOff, Volume2, VolumeX } from "lucide-react";
+-import { useEffect, useMemo, useRef, useState } from "react";
+-import { FlowCanvas } from "@/components/flow/canvas";
+-import { Button, Card, DemoNote, Eyebrow, H2, Pill, Switch, Title } from "@/components/atelier/ui";
+-import { serviceById } from "@/lib/demo-data";
+-import { usePreview } from "@/lib/store";
+-import { useSimulator } from "@/lib/use-simulator";
+-
+-const NOTE: Record<string, string> = {
+-  check_availability: "checked the diary", create_booking: "made the booking", search_knowledge: "looked in your Notebook", get_opening_hours: "checked your hours",
+-  transfer_call: "passed the call to your team", take_message: "took a message", escalate: "alerted you", find_booking: "looked for a booking",
+-};
+-
+-export default function Rehearse() {
+-  const sim = useSimulator();
+-  const agent = usePreview((s) => s.draft.persona.agentName);
+-  const [text, setText] = useState("");
+-  const end = useRef<HTMLDivElement>(null);
+-  useEffect(() => { end.current?.scrollIntoView({ block: "nearest", behavior: "smooth" }); }, [sim.messages]);
+-  const live = sim.messages.length > 0;
+-  // Path through the conversation map, lit up as the rehearsal moves (from Design C).
+-  const [visited, setVisited] = useState<string[]>([]);
+-  useEffect(() => {
+-    if (!sim.messages.length) { setVisited([]); return; }
+-    setVisited((v) => {
+-      const base = v.length ? [...v] : ["persona", "greet"];
+-      if (sim.state.node !== "greet" && !base.includes("intent")) base.push("intent");
+-      return base.includes(sim.state.node) ? base : [...base, sim.state.node];
+-    });
+-  }, [sim.state.node, sim.messages.length]);
+-  const trace = useMemo(() => sim.messages.filter((m) => m.event.kind === "tool" || m.event.kind === "guardrail" || m.event.kind === "citation"), [sim.messages]);
+-  const STAGE: Record<string, string> = { open: "Listening", need_service: "Asking which service", need_time: "Asking for a time", offered: "Offering times", need_name: "Taking a name", confirming: "Waiting for a yes", booked: "Booked", transferred: "Handed to the team", ended: "Finished" };
+-
+-  return (
+-    <div className="space-y-12">
+-    <div className="grid grid-cols-1 gap-10 lg:grid-cols-[1fr_420px]">
+-      <div>
+-        <Eyebrow>Rehearsal room</Eyebrow>
+-        <Title className="mt-4">Play the caller. See how {agent} responds.</Title>
+-        <p className="mt-5 max-w-xl text-lg text-atl-soft">Nothing here reaches a real client or calendar. Try something ordinary, then something awkward.</p>
+-        <div className="mt-8 grid gap-3 sm:grid-cols-2">
+-          {sim.scenarios.map((s) => (
+-            <button key={s.id} onClick={() => sim.runScenario(s.id)} className="rounded-2xl border border-atl-line bg-atl-paper px-5 py-4 text-left transition hover:border-atl-champ">
+-              <div className="font-serif text-lg">{s.label}</div>
+-              <div className="mt-1 line-clamp-1 text-xs text-atl-soft">“{s.lines[0]}”</div>
+-            </button>
+-          ))}
+-        </div>
+-        <Card className="mt-8 flex flex-wrap items-center justify-between gap-4 p-5">
+-          <div><div className="font-medium">Rehearse a bad day</div><div className="text-sm text-atl-soft">Pretend the diary or knowledge service isn&apos;t responding.</div></div>
+-          <Switch label="Simulate provider failures" on={sim.failTools} onChange={sim.setFailTools} />
+-        </Card>
+-        <div className="mt-6"><DemoNote>This rehearsal uses a rule-based stand-in for the language model, so phrasing is simpler than the live receptionist will be. The behaviour — what it checks, what it refuses, when it hands over — is what we&apos;re testing.</DemoNote></div>
+-      </div>
+-
+-      <div className="mx-auto w-full max-w-[420px]">
+-        <div className="rounded-[44px] border border-atl-line bg-atl-ink p-3 shadow-2xl">
+-          <div className="flex h-[640px] flex-col overflow-hidden rounded-[34px] bg-atl-paper">
+-            <div className="flex flex-col items-center gap-2 border-b border-atl-line px-6 pb-5 pt-7">
+-              <motion.div animate={{ scale: sim.speaking ? [1, 1.08, 1] : 1 }} transition={{ repeat: sim.speaking ? Infinity : 0, duration: 1.2 }} className="grid h-16 w-16 place-items-center rounded-full bg-gradient-to-br from-atl-champ to-atl-champdeep font-serif text-2xl text-atl-paper">{agent[0]}</motion.div>
+-              <div className="font-serif text-xl">{agent}</div>
+-              <div className="text-xs text-atl-soft">{!live ? "Ready to rehearse" : sim.speaking ? "speaking…" : sim.thinking ? "thinking…" : sim.listening ? "listening…" : "your turn"}</div>
+-              <div className="flex h-5 items-end gap-[3px]" aria-hidden>
+-                {Array.from({ length: 18 }, (_, i) => <motion.span key={i} className="w-[3px] rounded-full bg-atl-champdeep/70" animate={{ height: sim.speaking ? [4, 6 + ((i * 7) % 14), 4] : 3 }} transition={{ repeat: sim.speaking ? Infinity : 0, duration: 0.5 + (i % 4) * 0.12 }} />)}
+-              </div>
+-            </div>
+-            <div className="flex-1 space-y-3 overflow-y-auto px-5 py-4" aria-live="polite">
+-              {!live && <div className="grid h-full place-items-center"><Button onClick={sim.start}><PhoneCall size={16} /> Ring the studio</Button></div>}
+-              {sim.messages.map((m) => {
+-                const e = m.event;
+-                if (e.kind === "caller") return <div key={m.id} className="ml-auto max-w-[80%] rounded-3xl rounded-br-md bg-atl-ink px-4 py-2.5 text-[15px] text-atl-paper">{e.text}</div>;
+-                if (e.kind === "agent") return <div key={m.id} className={clsx("max-w-[86%] rounded-3xl rounded-bl-md bg-atl-bg px-4 py-2.5 text-[15px] ring-1 ring-atl-line", m.interrupted && "opacity-70")}>{e.text.slice(0, m.shown ?? e.text.length)}{m.interrupted && <span className="ml-1 text-xs italic text-atl-soft">— interrupted</span>}</div>;
+-                if (e.kind === "tool") return <div key={m.id} className={clsx("text-center text-[11px] italic", e.ok ? "text-atl-champdeep" : "text-atl-rose")}>{agent} {NOTE[e.name] ?? e.name}{e.ok ? "" : " — but it didn't respond"}</div>;
+-                if (e.kind === "guardrail") return <div key={m.id} className="mx-auto max-w-[90%] rounded-2xl bg-atl-champ/10 px-3 py-2 text-center text-[11px] text-atl-champdeep">House rule applied ({e.rule.replaceAll("_", " ")}): {e.text}</div>;
+-                if (e.kind === "citation") return <div key={m.id} className="text-[10px] text-atl-soft">from your Notebook: “{e.title}”</div>;
+-                return <div key={m.id} className="text-center text-[10px] uppercase tracking-[0.2em] text-atl-soft">{e.label}</div>;
+-              })}
+-              <div ref={end} />
+-            </div>
+-            <form onSubmit={(e) => { e.preventDefault(); sim.submit(text); setText(""); }} className="flex items-center gap-2 border-t border-atl-line p-3">
+-              <button type="button" onClick={sim.listening ? sim.stopListening : sim.listen} disabled={!sim.sttSupported} className={clsx("grid h-10 w-10 shrink-0 place-items-center rounded-full ring-1 ring-atl-line", sim.listening && "bg-atl-rose text-atl-paper", !sim.sttSupported && "opacity-30")} aria-label="Speak (browser speech recognition)"><Mic size={16} /></button>
+-              <input aria-label="Caller message" value={sim.interim || text} onChange={(e) => setText(e.target.value)} placeholder="Say something as the caller…" className="min-w-0 flex-1 rounded-full bg-atl-bg px-4 py-2.5 text-sm outline-none ring-1 ring-atl-line focus:ring-atl-champ" />
+-              <button type="button" onClick={() => sim.setTts(!sim.tts)} disabled={!sim.ttsSupported} className="grid h-10 w-10 place-items-center rounded-full text-atl-soft disabled:opacity-30" aria-label={sim.tts ? "Mute voice" : "Hear replies"}>{sim.tts ? <Volume2 size={16} /> : <VolumeX size={16} />}</button>
+-              {live && <button type="button" onClick={sim.start} className="grid h-10 w-10 place-items-center rounded-full bg-atl-rose text-atl-paper" aria-label="Hang up and restart"><PhoneOff size={16} /></button>}
+-            </form>
+-          </div>
+-        </div>
+-        <p className="mt-3 text-center text-xs text-atl-soft">Simulated call · interrupt at any time by typing</p>
+-      </div>
+-    </div>
+-
+-    <section className="grid grid-cols-1 gap-8 xl:grid-cols-[1.2fr_1fr]">
+-      <div>
+-        <H2>The path this conversation is taking</H2>
+-        <p className="mt-1 text-sm text-atl-soft">Each step lights up as {agent} reaches it. The highlighted step is where it is now.</p>
+-        <div className="mt-5"><FlowCanvas look="ivory" active={live ? sim.state.node : undefined} visited={visited} height={620} /></div>
+-      </div>
+-      <div className="space-y-6">
+-        <Card className="p-6">
+-          <div className="font-serif text-xl">Where things stand</div>
+-          <dl className="mt-4 grid grid-cols-2 gap-x-4 gap-y-3 text-sm">
+-            {[["Stage", STAGE[sim.state.stage] ?? sim.state.stage], ["Service", sim.state.serviceId ? serviceById(sim.state.serviceId).name : "—"], ["Times offered", String(sim.state.offered.length)], ["Caller", sim.state.customerName ?? "—"], ["Bookings made", String(sim.state.bookings.length)], ["Frustration", ["calm", "a little", "high"][Math.min(2, sim.state.frustration)]], ["Current step", sim.state.node]].map(([k, v]) => (
+-              <div key={k}><dt className="text-xs uppercase tracking-[0.16em] text-atl-soft">{k}</dt><dd className="mt-0.5">{v}</dd></div>
+-            ))}
+-          </dl>
+-        </Card>
+-        <Card className="p-6">
+-          <div className="flex items-center justify-between"><div className="font-serif text-xl">What {agent} did</div><Pill>{trace.length} actions</Pill></div>
+-          <ol className="mt-4 max-h-72 space-y-3 overflow-y-auto">
+-            {trace.length ? trace.map((m) => {
+-              const e = m.event;
+-              if (e.kind === "tool") return (
+-                <li key={m.id} className={clsx("rounded-2xl p-3 ring-1", e.ok ? "bg-atl-bg/60 ring-atl-line" : "bg-atl-rose/5 ring-atl-rose/40")}>
+-                  <div className="flex items-center justify-between text-sm"><span className={e.ok ? "font-medium" : "font-medium text-atl-rose"}>{e.name.replaceAll("_", " ")}</span><span className="text-xs text-atl-soft">{e.latencyMs} ms</span></div>
+-                  <div className="mt-1 text-xs text-atl-soft">{Object.entries(e.args).filter(([, v]) => v !== undefined).map(([k, v]) => `${k}: ${String(v)}`).join(" · ")}</div>
+-                  <div className="mt-1 text-sm">{e.result}</div>
+-                </li>
+-              );
+-              if (e.kind === "guardrail") return <li key={m.id} className="rounded-2xl bg-atl-champ/10 p-3 text-sm text-atl-champdeep"><span className="font-medium">House rule — {e.rule.replaceAll("_", " ")}</span><div className="text-xs">{e.text}</div></li>;
+-              if (e.kind === "citation") return <li key={m.id} className="text-xs text-atl-soft">Quoted from your Notebook: “{e.title}” (edition {e.version})</li>;
+-              return null;
+-            }) : <li className="text-sm text-atl-soft">Actions and house rules will appear here as you talk.</li>}
+-          </ol>
+-        </Card>
+-        <Card className="p-6">
+-          <div className="font-serif text-xl">Pace of each reply</div>
+-          <table className="mt-3 w-full text-sm">
+-            <thead><tr className="text-left text-xs uppercase tracking-[0.16em] text-atl-soft"><th className="pb-2 font-normal">Turn</th><th className="pb-2 text-right font-normal">Speaking</th><th className="pb-2 text-right font-normal">Checking</th></tr></thead>
+-            <tbody>{sim.timings.slice(-6).map((t) => <tr key={t.turn} className="border-t border-atl-line"><td className="py-1.5">{t.turn}</td><td className="text-right">{t.agentMs} ms</td><td className="text-right">{t.toolMs} ms</td></tr>)}</tbody>
+-          </table>
+-          <p className="mt-2 text-xs italic text-atl-soft">Animation timings for the rehearsal, not measurements. Real response times are measured from Phase 3.</p>
+-        </Card>
+-      </div>
+-    </section>
+-    </div>
+-  );
++// This release only includes the authenticated Studio text simulator.
++export default function DisabledMediaRoute() {
++  notFound();
+ }
+diff --git a/apps/previews/src/app/atelier/studio/voice/page.tsx b/apps/previews/src/app/atelier/studio/voice/page.tsx
+--- a/apps/previews/src/app/atelier/studio/voice/page.tsx
++++ b/apps/previews/src/app/atelier/studio/voice/page.tsx
+@@ -1,7 +1,6 @@
+ "use client";
+ 
+ import { clsx } from "clsx";
+-import { Play } from "lucide-react";
+ import { useMemo, useState } from "react";
+ import { Button, Card, DemoNote, Eyebrow, field, H2, Label, Pill, Range, Switch, Title } from "@/components/atelier/ui";
+ import { APPOINTMENTS, SERVICES } from "@/lib/demo-data";
+@@ -21,12 +20,7 @@
+     const r = respond(sample, initialState(), { persona: p, knowledge: s.knowledge, appointments: APPOINTMENTS });
+     return r.events.filter((e) => e.kind === "agent").map((e) => (e as { text: string }).text).join(" ");
+   }, [sample, p, s.knowledge]);
+-  const speak = (text: string, lang = "en-GB") => {
+-    if (!("speechSynthesis" in window)) return;
+-    const u = new SpeechSynthesisUtterance(text);
+-    u.lang = lang; u.rate = s.draft.speakingRate;
+-    speechSynthesis.cancel(); speechSynthesis.speak(u);
+-  };
++
+ 
+   return (
+     <div className="space-y-12">
+@@ -51,12 +45,11 @@
+         </Card>
+         <div className="space-y-6">
+           <Card className="p-8">
+-            <Eyebrow>Hear the difference</Eyebrow>
++            <Eyebrow>Read the difference</Eyebrow>
+             <div className="mt-4 flex flex-wrap gap-2">{SAMPLES.map((x) => <button key={x} onClick={() => setSample(x)} className={clsx("rounded-full px-3 py-1.5 text-xs ring-1", sample === x ? "bg-atl-ink text-atl-paper ring-atl-ink" : "ring-atl-line")}>{x}</button>)}</div>
+             <p className="mt-6 text-sm text-atl-soft">A caller asks: “{sample}”</p>
+             <p className="mt-2 font-serif text-2xl leading-snug">“{reply}”</p>
+-            <Button variant="outline" className="mt-6" onClick={() => speak(reply)}><Play size={14} /> Play with browser voice</Button>
+-            <div className="mt-4"><DemoNote>Answers come from your Notebook. The browser voice is a stand-in for the real voice provider.</DemoNote></div>
++            <div className="mt-4"><DemoNote>This local text preview does not play audio or place calls.</DemoNote></div>
+           </Card>
+           <Card className="p-6">
+             <Label>Voice</Label>
+@@ -65,7 +58,6 @@
+                 <div key={v.id} className="flex items-center gap-3 py-3">
+                   <input type="radio" name="v" aria-label={v.label} className="accent-[rgb(var(--atl-champdeep))]" checked={s.draft.voiceId === v.id} onChange={() => s.setDraft({ voiceId: v.id })} />
+                   <div className="flex-1"><div className="font-serif text-lg">{v.label.split(" · ")[0]}</div><div className="text-xs text-atl-soft">{v.label.split(" · ")[1]}</div></div>
+-                  <button className="text-atl-soft hover:text-atl-ink" aria-label={`Preview ${v.label}`} onClick={() => speak(p.greeting.replace("{business}", p.businessName).replace("{agent}", p.agentName), v.accent)}><Play size={16} /></button>
+                 </div>
+               ))}
+             </div>
+diff --git a/apps/previews/src/app/command/(console)/agents/new/page.tsx b/apps/previews/src/app/command/(console)/agents/new/page.tsx
+--- a/apps/previews/src/app/command/(console)/agents/new/page.tsx
++++ b/apps/previews/src/app/command/(console)/agents/new/page.tsx
+@@ -77,7 +77,7 @@
+             <Btn onClick={w.back} disabled={w.step === 0}><ChevronLeft size={14} /> Back</Btn>
+             {w.step < w.steps.length - 1
+               ? <Btn variant="primary" onClick={w.next} disabled={!w.canNext}>Next <ChevronRight size={14} /></Btn>
+-              : <Btn variant="primary" onClick={() => { w.finish(); router.push("/command/simulator"); }}>Save draft & open simulator</Btn>}
++              : <Btn variant="primary" onClick={() => { w.finish(); router.push("/flow/app/studio"); }}>Save draft & open simulator</Btn>}
+           </div>
+         </Panel>
+       </div>
+diff --git a/apps/previews/src/app/command/(console)/agents/page.tsx b/apps/previews/src/app/command/(console)/agents/page.tsx
+--- a/apps/previews/src/app/command/(console)/agents/page.tsx
++++ b/apps/previews/src/app/command/(console)/agents/page.tsx
+@@ -23,7 +23,7 @@
+     <>
+       <PageHead kicker="Build · agent" title={`${p.agentName} — AI receptionist`}>
+         <Link href="/command/agents/new"><Btn><Plus size={14} /> New agent wizard</Btn></Link>
+-        <Link href="/command/simulator"><Btn>Test in simulator</Btn></Link>
++        <Link href="/flow/app/studio"><Btn>Test in simulator</Btn></Link>
+       </PageHead>
+       <div className="mb-4 flex flex-wrap items-center gap-3 rounded-lg border border-cmd-line bg-cmd-panel px-4 py-3 text-sm">
+         <Tag tone="ok">live v{live.version}</Tag>
+@@ -56,10 +56,9 @@
+                 <label key={v.id} className={clsx("flex cursor-pointer items-center gap-3 rounded-md border px-3 py-2", s.draft.voiceId === v.id ? "border-cmd-violet bg-cmd-violet/10" : "border-cmd-line hover:border-cmd-violet/40")}>
+                   <input type="radio" name="voice" className="accent-[rgb(var(--cmd-violet))]" checked={s.draft.voiceId === v.id} onChange={() => s.setDraft({ voiceId: v.id })} />
+                   <span className="flex-1 text-sm">{v.label}</span><span className="font-mono text-[10px] text-cmd-mute">{v.accent} · {v.pace}</span>
+-                  <button type="button" className="rounded border border-cmd-line px-2 py-0.5 text-[11px] text-cmd-mute hover:text-cmd-text" onClick={(e) => { e.preventDefault(); if ("speechSynthesis" in window) { const u = new SpeechSynthesisUtterance(p.greeting.replace("{business}", p.businessName).replace("{agent}", p.agentName)); u.lang = v.accent; u.rate = s.draft.speakingRate; speechSynthesis.cancel(); speechSynthesis.speak(u); } }}>Preview</button>
+                 </label>
+               ))}
+-              <p className="text-xs text-cmd-mute">Preview uses your browser&apos;s built-in speech synthesis as a stand-in. Production voices come from the selected TTS provider.</p>
++              <p className="text-xs text-cmd-mute">Audio preview is unavailable in this text-only release.</p>
+               <Field label={`Speaking rate · ${s.draft.speakingRate.toFixed(2)}×`}><Slider label="Speaking rate" min={0.8} max={1.2} step={0.05} value={s.draft.speakingRate} onChange={(n) => s.setDraft({ speakingRate: n })} /></Field>
+             </div>
+           </Panel>
+diff --git a/apps/previews/src/app/command/(console)/simulator/page.tsx b/apps/previews/src/app/command/(console)/simulator/page.tsx
+--- a/apps/previews/src/app/command/(console)/simulator/page.tsx
++++ b/apps/previews/src/app/command/(console)/simulator/page.tsx
+@@ -1,105 +1,6 @@
+-"use client";
++import { notFound } from "next/navigation";
+ 
+-import { clsx } from "clsx";
+-import { Mic, MicOff, Play, RotateCcw, Send, ShieldAlert, Volume2, VolumeX, Wrench, Zap } from "lucide-react";
+-import { useEffect, useRef, useState } from "react";
+-import { Btn, PageHead, Panel, Tag, Toggle } from "@/components/command/ui";
+-import { Waveform } from "@/components/command/waveform";
+-import { useSimulator } from "@/lib/use-simulator";
+-
+-export default function Simulator() {
+-  const sim = useSimulator();
+-  const [text, setText] = useState("");
+-  const endRef = useRef<HTMLDivElement>(null);
+-  useEffect(() => { endRef.current?.scrollIntoView({ block: "nearest", behavior: "smooth" }); }, [sim.messages]);
+-  const started = sim.messages.length > 0;
+-  const tools = sim.messages.filter((m) => m.event.kind === "tool" || m.event.kind === "guardrail" || m.event.kind === "citation");
+-
+-  return (
+-    <>
+-      <PageHead kicker="Build · test" title="Conversation simulator">
+-        <Tag tone="warn">Text simulation · rule-based stand-in for the LLM</Tag>
+-      </PageHead>
+-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-[1fr_380px]">
+-        <Panel dense title={<span className="flex items-center gap-2">session <span className={clsx("h-1.5 w-1.5 rounded-full", started ? "bg-cmd-ok cmd-blink" : "bg-cmd-mute")} /> {sim.state.stage}</span>}
+-          action={<div className="flex items-center gap-2">
+-            <span className="hidden font-mono text-[10px] text-cmd-mute sm:inline">fail tools</span>
+-            <Toggle label="Simulate provider failures" on={sim.failTools} onChange={sim.setFailTools} />
+-            <button className="rounded p-1 text-cmd-mute hover:text-cmd-text disabled:opacity-30" onClick={() => sim.setTts(!sim.tts)} disabled={!sim.ttsSupported} aria-label={sim.tts ? "Mute browser voice" : "Speak replies with browser voice"} title="Browser speech synthesis">{sim.tts ? <Volume2 size={15} /> : <VolumeX size={15} />}</button>
+-          </div>}>
+-          <div className="border-b border-cmd-line px-4 py-3">
+-            <Waveform level={sim.speaking ? sim.level : sim.listening ? 0.45 : sim.thinking ? 0.12 : 0} height={52} />
+-            <div className="mt-1 flex justify-between font-mono text-[10px] text-cmd-mute">
+-              <span>{sim.speaking ? "AGENT SPEAKING — type to barge in" : sim.thinking ? "THINKING…" : sim.listening ? "LISTENING (browser STT)" : "IDLE"}</span>
+-              <span>turn {sim.timings.length}</span>
+-            </div>
+-          </div>
+-          <div className="h-[440px] space-y-3 overflow-y-auto px-4 py-4 scroll-thin" aria-live="polite">
+-            {!started && (
+-              <div className="grid h-full place-items-center text-center">
+-                <div>
+-                  <p className="text-sm text-cmd-mute">Start a simulated call, then type as the caller.</p>
+-                  <Btn variant="primary" className="mt-3" onClick={sim.start}><Play size={14} /> Start call</Btn>
+-                </div>
+-              </div>
+-            )}
+-            {sim.messages.map((m) => {
+-              const e = m.event;
+-              if (e.kind === "caller") return <div key={m.id} className="ml-auto max-w-[80%] rounded-lg rounded-br-sm bg-cmd-raised px-3 py-2 text-sm"><div className="font-mono text-[10px] uppercase text-cmd-mute">caller</div>{e.text}</div>;
+-              if (e.kind === "agent") return (
+-                <div key={m.id} className="max-w-[85%] rounded-lg rounded-bl-sm border border-cmd-violet/30 bg-cmd-violet/10 px-3 py-2 text-sm">
+-                  <div className="font-mono text-[10px] uppercase text-cmd-violet">agent {m.interrupted && <span className="text-cmd-warn">· interrupted</span>}</div>
+-                  {e.text.slice(0, m.shown ?? e.text.length)}{(m.shown ?? 0) < e.text.length && !m.interrupted && <span className="cmd-blink">▍</span>}
+-                </div>
+-              );
+-              if (e.kind === "tool") return <div key={m.id} className={clsx("flex items-start gap-2 font-mono text-[11px]", e.ok ? "text-cmd-cyan" : "text-cmd-bad")}><Wrench size={12} className="mt-0.5 shrink-0" />{e.name}({Object.keys(e.args).join(", ")}) → {e.result}</div>;
+-              if (e.kind === "guardrail") return <div key={m.id} className="flex items-start gap-2 font-mono text-[11px] text-cmd-warn"><ShieldAlert size={12} className="mt-0.5 shrink-0" />guardrail:{e.rule} — {e.text}</div>;
+-              if (e.kind === "citation") return <div key={m.id} className="font-mono text-[10px] text-cmd-mute">↳ source: {e.title} (v{e.version})</div>;
+-              return <div key={m.id} className="text-center font-mono text-[10px] uppercase tracking-wider text-cmd-mute">— {e.label} —</div>;
+-            })}
+-            {sim.thinking && <div className="font-mono text-[11px] text-cmd-mute cmd-blink">agent is thinking…</div>}
+-            <div ref={endRef} />
+-          </div>
+-          <form onSubmit={(e) => { e.preventDefault(); sim.submit(text); setText(""); }} className="flex items-center gap-2 border-t border-cmd-line p-3">
+-            <button type="button" disabled={!sim.sttSupported} onClick={sim.listening ? sim.stopListening : sim.listen} className={clsx("grid h-9 w-9 shrink-0 place-items-center rounded-md border", sim.listening ? "border-cmd-bad text-cmd-bad" : "border-cmd-line text-cmd-mute hover:text-cmd-text", !sim.sttSupported && "opacity-30")} aria-label={sim.listening ? "Stop listening" : "Speak (browser speech recognition)"} title={sim.sttSupported ? "Uses your browser's speech recognition" : "Speech recognition not supported in this browser"}>
+-              {sim.listening ? <MicOff size={15} /> : <Mic size={15} />}
+-            </button>
+-            <input value={sim.interim || text} onChange={(e) => setText(e.target.value)} placeholder={started ? "Speak as the caller…" : "Type to start a call…"} className="min-w-0 flex-1 rounded-md border border-cmd-line bg-cmd-bg px-3 py-2 text-sm focus:border-cmd-violet focus:outline-none" aria-label="Caller message" />
+-            <Btn type="submit" variant="primary" disabled={!text.trim()} aria-label="Send"><Send size={14} /></Btn>
+-            <Btn type="button" onClick={sim.start} aria-label="Restart call"><RotateCcw size={14} /></Btn>
+-          </form>
+-        </Panel>
+-
+-        <div className="space-y-4">
+-          <Panel title="Test scenarios">
+-            <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 xl:grid-cols-1">
+-              {sim.scenarios.map((s) => (
+-                <button key={s.id} onClick={() => sim.runScenario(s.id)} className="flex items-center gap-2 rounded-md border border-cmd-line px-3 py-1.5 text-left text-sm hover:border-cmd-violet/60 hover:bg-cmd-raised"><Zap size={12} className="text-cmd-violet" />{s.label}</button>
+-              ))}
+-            </div>
+-          </Panel>
+-          <Panel title="State inspector">
+-            <dl className="space-y-1 font-mono text-[11px]">
+-              {[["stage", sim.state.stage], ["service", sim.state.serviceId ?? "—"], ["offered", sim.state.offered.length], ["customer", sim.state.customerName ?? "—"], ["bookings", sim.state.bookings.length], ["frustration", sim.state.frustration], ["flow node", sim.state.node]].map(([k, v]) => (
+-                <div key={k as string} className="flex justify-between"><dt className="text-cmd-mute">{k}</dt><dd>{String(v)}</dd></div>
+-              ))}
+-            </dl>
+-          </Panel>
+-          <Panel title="Tool & guardrail trace" dense>
+-            <ol className="max-h-56 overflow-y-auto p-3 font-mono text-[11px] scroll-thin">
+-              {tools.length ? tools.map((m) => {
+-                const e = m.event;
+-                return <li key={m.id} className="border-b border-cmd-line/60 py-1 last:border-0">{e.kind === "tool" ? <span className={e.ok ? "text-cmd-cyan" : "text-cmd-bad"}>{e.ok ? "✓" : "✗"} {e.name} · {e.latencyMs}ms</span> : e.kind === "guardrail" ? <span className="text-cmd-warn">⚑ {e.rule}</span> : e.kind === "citation" ? <span className="text-cmd-mute">§ {e.entryId}</span> : null}</li>;
+-              }) : <li className="text-cmd-mute">No tools called yet.</li>}
+-            </ol>
+-          </Panel>
+-          <Panel title="Turn timing (simulated)">
+-            <table className="w-full font-mono text-[11px]"><thead className="text-cmd-mute"><tr><th className="text-left font-normal">turn</th><th className="text-right font-normal">agent</th><th className="text-right font-normal">tools</th></tr></thead>
+-              <tbody>{sim.timings.slice(-6).map((t) => <tr key={t.turn}><td>{t.turn}</td><td className="text-right">{t.agentMs}ms</td><td className="text-right">{t.toolMs}ms</td></tr>)}</tbody></table>
+-            <p className="mt-2 text-[11px] text-cmd-mute">Animation timings only. Real STT/LLM/TTS latency is measured in Phase 3.</p>
+-          </Panel>
+-        </div>
+-      </div>
+-    </>
+-  );
++// This release only includes the authenticated Studio text simulator.
++export default function DisabledMediaRoute() {
++  notFound();
+ }
+diff --git a/apps/previews/src/app/command/page.tsx b/apps/previews/src/app/command/page.tsx
+--- a/apps/previews/src/app/command/page.tsx
++++ b/apps/previews/src/app/command/page.tsx
+@@ -58,7 +58,7 @@
+           <div className="mt-8 flex flex-wrap gap-3">
+             <Link href="/command/login" className="inline-flex items-center gap-2 rounded-md bg-cmd-violet-strong px-5 py-2.5 font-medium text-white hover:bg-cmd-violet-strong/85">Sign in or create a workspace <ArrowRight size={16} /></Link>
+             <button onClick={() => { exploreDemo(); router.push("/command/ops"); }} className="inline-flex items-center gap-2 rounded-md border border-cmd-warn/60 px-5 py-2.5 text-cmd-warn hover:bg-cmd-warn/10">Explore with demo data</button>
+-            <Link href="/command/simulator" className="inline-flex items-center gap-2 rounded-md border border-cmd-line px-5 py-2.5 hover:border-cmd-cyan">Try the simulator</Link>
++            <Link href="/flow/app/studio" className="inline-flex items-center gap-2 rounded-md border border-cmd-line px-5 py-2.5 hover:border-cmd-cyan">Open text testing</Link>
+           </div>
+           <p className="mt-6 text-xs text-cmd-mute">Preview only: there is no live phone line behind this page. Telephony arrives in Phase 4, after approval.</p>
+         </div>
+diff --git a/apps/previews/src/app/flow/app/agent/page.tsx b/apps/previews/src/app/flow/app/agent/page.tsx
+--- a/apps/previews/src/app/flow/app/agent/page.tsx
++++ b/apps/previews/src/app/flow/app/agent/page.tsx
+@@ -21,21 +21,15 @@
+   const [note, setNote] = useState("");
+   const saved = s.published.at(-1)!;
+   const dirty = JSON.stringify(saved.config) !== JSON.stringify(s.draft);
+-  // "Hear the difference": re-runs the simulator so persona changes are visible immediately.
++  // Text preview: re-runs the simulator so persona changes are visible immediately.
+   const reply = useMemo(() => respond(sample, initialState(), { persona: p, knowledge: s.knowledge, appointments: APPOINTMENTS }).events.filter((e) => e.kind === "agent").map((e) => (e as { text: string }).text).join(" "), [sample, p, s.knowledge]);
+-  const speak = (text: string, lang = "en-GB") => {
+-    if (!("speechSynthesis" in window)) return;
+-    const u = new SpeechSynthesisUtterance(text);
+-    u.lang = lang; u.rate = s.draft.speakingRate;
+-    speechSynthesis.cancel(); speechSynthesis.speak(u);
+-  };
+-  const greeting = p.greeting.replace("{business}", p.businessName).replace("{agent}", p.agentName);
++
+ 
+   return (
+     <>
+       <Heading kicker="Agent" title={`${p.agentName} — configuration`}>
+         <Link href="/flow/app/new"><FBtn>New agent wizard</FBtn></Link>
+-        <Link href="/flow/app/simulate"><FBtn><Play size={14} /> Simulate</FBtn></Link>
++        <Link href="/flow/app/studio"><FBtn><Play size={14} /> Simulate</FBtn></Link>
+       </Heading>
+       <LiveAgents />
+       <Glass className="mb-4 flex flex-wrap items-center gap-3 p-4">
+@@ -69,13 +63,12 @@
+           </Glass>
+           <div className="space-y-4">
+             <Glass glow="cyan">
+-              <GHead title="Hear the difference" right={<Chip tone="cyan">live preview</Chip>} />
++              <GHead title="Text preview" right={<Chip tone="cyan">local simulation</Chip>} />
+               <div className="p-4">
+                 <div className="flex flex-wrap gap-2">{SAMPLES.map((x) => <button key={x} onClick={() => setSample(x)} className={clsx("rounded-xl border px-3 py-1.5 text-xs", sample === x ? "border-flw-cyan text-flw-cyan" : "border-flw-line text-flw-mute")}>{x}</button>)}</div>
+                 <p className="mt-4 text-xs text-flw-mute">Caller: “{sample}”</p>
+                 <p className="mt-1 font-display text-lg leading-snug">“{reply}”</p>
+-                <FBtn className="mt-4" onClick={() => speak(reply)}><Play size={14} /> Play (browser voice)</FBtn>
+-                <p className="mt-2 text-[11px] text-flw-mute">Answers come from Knowledge; the browser voice stands in for the production TTS voice.</p>
++                <p className="mt-2 text-[11px] text-flw-mute">This browser-only preview does not place calls or play audio.</p>
+               </div>
+             </Glass>
+             <Glass>
+@@ -84,7 +77,6 @@
+                 <li key={v.id} className="flex items-center gap-3 border-t border-flw-line/60 px-4 py-2.5 first:border-0">
+                   <input type="radio" name="voice" aria-label={v.label} className="accent-[rgb(var(--flw-cyan))]" checked={s.draft.voiceId === v.id} onChange={() => s.setDraft({ voiceId: v.id })} />
+                   <span className="flex-1 text-sm">{v.label}</span><span className="font-mono text-[10px] text-flw-mute">{v.accent} · {v.pace}</span>
+-                  <button onClick={() => speak(greeting, v.accent)} aria-label={`Preview ${v.label}`} className="text-flw-mute hover:text-flw-cyan"><Play size={14} /></button>
+                 </li>
+               ))}</ul>
+             </Glass>
+diff --git a/apps/previews/src/app/flow/app/canvas/page.tsx b/apps/previews/src/app/flow/app/canvas/page.tsx
+--- a/apps/previews/src/app/flow/app/canvas/page.tsx
++++ b/apps/previews/src/app/flow/app/canvas/page.tsx
+@@ -62,7 +62,7 @@
+                 <pre className="overflow-x-auto rounded-xl bg-flw-bg/80 p-3 font-mono text-[11px] text-flw-cyan">{JSON.stringify(TOOL_SCHEMAS[node.tool], null, 2)}</pre>
+                 <p className="mt-1 text-[11px] text-flw-mute">Arguments are validated server-side before execution (Phase 5).</p></div>
+             )}
+-            <Link href="/flow/app/simulate"><FBtn className="w-full"><Play size={14} /> Test this flow</FBtn></Link>
++            <Link href="/flow/app/studio"><FBtn className="w-full"><Play size={14} /> Test this flow</FBtn></Link>
+           </div>
+         </Glass>
+         <Glass>
+diff --git a/apps/previews/src/app/flow/app/new/page.tsx b/apps/previews/src/app/flow/app/new/page.tsx
+--- a/apps/previews/src/app/flow/app/new/page.tsx
++++ b/apps/previews/src/app/flow/app/new/page.tsx
+@@ -84,7 +84,7 @@
+                       await api(`/orgs/${active.organization.id}/agents`, { method: "POST", body: { name: d.agentName, greeting: d.greeting.replace("{business}", d.businessName).replace("{agent}", d.agentName), voice_id: d.voiceId, language: "en-GB" } });
+                     } catch (e) { setSaveErr(e instanceof ApiError ? e.detail : "Could not save the agent"); return; }
+                   }
+-                  router.push(active ? "/flow/app/agent" : "/flow/app/simulate");
++                  router.push(active ? "/flow/app/agent" : "/flow/app/studio");
+                 }}>{active ? "Save to workspace" : "Save & simulate"}</FBtn>}
+           </div>
+         </Glass>
+diff --git a/apps/previews/src/app/flow/app/simulate/page.tsx b/apps/previews/src/app/flow/app/simulate/page.tsx
+--- a/apps/previews/src/app/flow/app/simulate/page.tsx
++++ b/apps/previews/src/app/flow/app/simulate/page.tsx
+@@ -1,124 +1,6 @@
+-"use client";
++import { notFound } from "next/navigation";
+ 
+-import { clsx } from "clsx";
+-import { AnimatePresence, motion } from "framer-motion";
+-import { Mic, Play, RotateCcw, Send, ShieldAlert, Volume2, VolumeX, Wrench } from "lucide-react";
+-import { useEffect, useMemo, useRef, useState } from "react";
+-import { FlowCanvas } from "@/components/flow/canvas";
+-import { useRecordSimulatedUsage } from "@/components/flow/live-usage";
+-import { Chip, FBtn, FSwitch, Glass, GHead, Orb } from "@/components/flow/ui";
+-import { useSimulator } from "@/lib/use-simulator";
+-
+-export default function Simulate() {
+-  const sim = useSimulator();
+-  useRecordSimulatedUsage(sim.messages.length);
+-  const [text, setText] = useState("");
+-  const [visited, setVisited] = useState<string[]>([]);
+-  const end = useRef<HTMLDivElement>(null);
+-  useEffect(() => { end.current?.scrollIntoView({ block: "nearest", behavior: "smooth" }); }, [sim.messages]);
+-  useEffect(() => {
+-    if (!sim.messages.length) { setVisited([]); return; }
+-    setVisited((v) => {
+-      const base = v.length ? [...v] : ["persona", "greet"];
+-      if (sim.state.node !== "greet" && !base.includes("intent")) base.push("intent");
+-      return base.includes(sim.state.node) ? base : [...base, sim.state.node];
+-    });
+-  }, [sim.state.node, sim.messages.length]);
+-  const tools = useMemo(() => sim.messages.filter((m) => m.event.kind === "tool" || m.event.kind === "guardrail"), [sim.messages]);
+-  const live = sim.messages.length > 0;
+-
+-  return (
+-    <div className="grid grid-cols-1 gap-4 xl:grid-cols-[420px_1fr]">
+-      <Glass glow="violet" className="flex h-[calc(100vh-130px)] min-h-[560px] flex-col">
+-        <div className="flex items-center gap-4 border-b border-flw-line/70 p-4">
+-          <Orb level={sim.speaking ? sim.level : sim.listening ? 0.5 : 0.08} size={64} />
+-          <div className="min-w-0 flex-1">
+-            <div className="font-display font-medium">Simulated call</div>
+-            <div className="font-mono text-[11px] text-flw-mute">{sim.speaking ? "agent speaking · type to interrupt" : sim.thinking ? "thinking" : live ? `node: ${sim.state.node}` : "idle"}</div>
+-          </div>
+-          <button onClick={() => sim.setTts(!sim.tts)} disabled={!sim.ttsSupported} className="text-flw-mute hover:text-flw-text disabled:opacity-30" aria-label={sim.tts ? "Mute browser voice" : "Speak replies"}>{sim.tts ? <Volume2 size={16} /> : <VolumeX size={16} />}</button>
+-        </div>
+-        <div className="border-b border-flw-line/70 px-4 py-2 text-[11px] text-flw-mute" data-testid="sim-source">
+-          {sim.source === "workspace" ? <>Answering from <span className="text-flw-cyan">{sim.business}</span>&apos;s real services, hours and availability. Practice bookings aren&apos;t added to your diary.</> : <>Demo salon data. Sign in to practise with your own workspace.</>}
+-          {sim.source === "workspace" && (sim.brain.kind === "claude"
+-            ? <span className="block" data-testid="sim-brain">Brain: AI · <span className="text-flw-lime">{sim.brain.name}</span> — natural conversation, answering only from your workspace. Uses your monthly AI allowance.</span>
+-            : <span className="block" data-testid="sim-brain">Brain: free practice brain (rule-based). For natural, human-like conversation, connect an AI model (Claude, Gemini, Groq…) on the server — see Voice lab.</span>)}
+-          {sim.brainNote && <span className="block text-flw-amber">{sim.brainNote}</span>}
+-          {sim.tts && <span className="block">Voice: {sim.voiceName ?? "browser default"}. For a more natural voice, install an “Enhanced” or “Natural” voice in your device settings, or use the Voice lab.</span>}
+-        </div>
+-        <div className="flex-1 space-y-3 overflow-y-auto p-4" aria-live="polite">
+-          {!live && <div className="grid h-full place-items-center"><FBtn variant="glow" onClick={sim.start}><Play size={14} /> Start simulation</FBtn></div>}
+-          <AnimatePresence initial={false}>
+-            {sim.messages.map((m) => {
+-              const e = m.event;
+-              return (
+-                <motion.div key={m.id} initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }}>
+-                  {e.kind === "caller" ? <div className="ml-auto max-w-[82%] rounded-2xl rounded-br-md bg-flw-line/70 px-3.5 py-2 text-sm">{e.text}</div>
+-                    : e.kind === "agent" ? <div className={clsx("max-w-[88%] rounded-2xl rounded-bl-md border border-flw-violet/40 bg-flw-violet/10 px-3.5 py-2 text-sm", m.interrupted && "border-flw-amber/50")}>{e.text.slice(0, m.shown ?? e.text.length)}{m.interrupted && <span className="ml-1 font-mono text-[10px] text-flw-amber">✂ interrupted</span>}</div>
+-                    : e.kind === "tool" ? <div className={clsx("flex items-center gap-2 font-mono text-[11px]", e.ok ? "text-flw-cyan" : "text-flw-pink")}><Wrench size={12} />{e.name} {e.ok ? "✓" : "✗"}</div>
+-                    : e.kind === "guardrail" ? <div className="flex items-start gap-2 font-mono text-[11px] text-flw-amber"><ShieldAlert size={12} className="mt-0.5" />{e.rule}</div>
+-                    : e.kind === "citation" ? <div className="font-mono text-[10px] text-flw-mute">§ {e.title} v{e.version}</div>
+-                    : <div className="text-center font-mono text-[10px] uppercase tracking-widest text-flw-mute">{e.label}</div>}
+-                </motion.div>
+-              );
+-            })}
+-          </AnimatePresence>
+-          <div ref={end} />
+-        </div>
+-        <form onSubmit={(e) => { e.preventDefault(); sim.submit(text); setText(""); }} className="flex items-center gap-2 border-t border-flw-line/70 p-3">
+-          <button type="button" onClick={sim.listening ? sim.stopListening : sim.listen} disabled={!sim.sttSupported} className={clsx("grid h-9 w-9 shrink-0 place-items-center rounded-xl border border-flw-line", sim.listening && "border-flw-pink text-flw-pink", !sim.sttSupported && "opacity-30")} aria-label="Speak (browser speech recognition)"><Mic size={15} /></button>
+-          <input aria-label="Caller message" value={sim.interim || text} onChange={(e) => setText(e.target.value)} placeholder="Message as the caller…" className="min-w-0 flex-1 rounded-xl border border-flw-line bg-flw-bg/70 px-3 py-2 text-sm outline-none focus:border-flw-cyan" />
+-          <FBtn type="submit" variant="glow" aria-label="Send" disabled={!text.trim()}><Send size={14} /></FBtn>
+-          <FBtn type="button" onClick={sim.start} aria-label="Restart"><RotateCcw size={14} /></FBtn>
+-        </form>
+-      </Glass>
+-
+-      <div className="min-w-0 space-y-4">
+-        <FlowCanvas active={live ? sim.state.node : undefined} visited={visited} height={540} />
+-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+-          <Glass>
+-            <GHead title="Tool execution" right={<div className="flex items-center gap-2 text-xs text-flw-mute">fail tools <FSwitch label="Simulate provider failures" on={sim.failTools} onChange={sim.setFailTools} /></div>} />
+-            <ol className="max-h-64 space-y-2 overflow-y-auto p-4">
+-              {tools.length ? tools.map((m) => {
+-                const e = m.event;
+-                if (e.kind === "tool") return (
+-                  <li key={m.id} className={clsx("rounded-xl border p-2.5", e.ok ? "border-flw-cyan/30 bg-flw-cyan/5" : "border-flw-pink/40 bg-flw-pink/5")}>
+-                    <div className="flex items-center justify-between font-mono text-xs"><span className={e.ok ? "text-flw-cyan" : "text-flw-pink"}>{e.name}</span><span className="text-flw-mute">{e.latencyMs}ms</span></div>
+-                    <div className="mt-1 truncate font-mono text-[10px] text-flw-mute">{JSON.stringify(e.args)}</div>
+-                    <div className="mt-1 text-xs">{e.result}</div>
+-                  </li>
+-                );
+-                if (e.kind === "guardrail") return <li key={m.id} className="rounded-xl border border-flw-amber/40 bg-flw-amber/5 p-2.5 text-xs text-flw-amber"><span className="font-mono">{e.rule}</span> — {e.text}</li>;
+-                return null;
+-              }) : <li className="text-sm text-flw-mute">Tool calls appear here with their validated arguments.</li>}
+-            </ol>
+-          </Glass>
+-          <Glass>
+-            <GHead title="Scenarios" right={<Chip tone="amber">rule-based stand-in</Chip>} />
+-            <div className="grid grid-cols-1 gap-2 p-4 sm:grid-cols-2">
+-              {sim.scenarios.map((s) => <button key={s.id} onClick={() => { setVisited([]); sim.runScenario(s.id); }} className="rounded-xl border border-flw-line bg-flw-surface/60 px-3 py-2 text-left text-sm hover:border-flw-violet/60">{s.label}</button>)}
+-            </div>
+-          </Glass>
+-        </div>
+-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+-          <Glass>
+-            <GHead title="State inspector" />
+-            <dl className="space-y-1 p-4 font-mono text-[11px]">
+-              {[["stage", sim.state.stage], ["service", sim.state.serviceId ?? "—"], ["offered", sim.state.offered.length], ["customer", sim.state.customerName ?? "—"], ["bookings", sim.state.bookings.length], ["frustration", sim.state.frustration], ["flow node", sim.state.node]].map(([k, v]) => (
+-                <div key={String(k)} className="flex justify-between"><dt className="text-flw-mute">{k}</dt><dd>{String(v)}</dd></div>
+-              ))}
+-            </dl>
+-          </Glass>
+-          <Glass>
+-            <GHead title="Turn timing (simulated)" />
+-            <div className="p-4">
+-              <table className="w-full font-mono text-[11px]"><thead className="text-flw-mute"><tr><th className="text-left font-normal">turn</th><th className="text-right font-normal">agent</th><th className="text-right font-normal">tools</th></tr></thead>
+-                <tbody>{sim.timings.slice(-6).map((t) => <tr key={t.turn}><td>{t.turn}</td><td className="text-right">{t.agentMs}ms</td><td className="text-right">{t.toolMs}ms</td></tr>)}</tbody></table>
+-              <p className="mt-2 text-[11px] text-flw-mute">Animation timings only; real STT/LLM/TTS latency is measured in Phase 3.</p>
+-            </div>
+-          </Glass>
+-        </div>
+-      </div>
+-    </div>
+-  );
++// This release only includes the authenticated Studio text simulator.
++export default function DisabledMediaRoute() {
++  notFound();
+ }
+diff --git a/apps/previews/src/app/flow/app/voice/page.tsx b/apps/previews/src/app/flow/app/voice/page.tsx
+--- a/apps/previews/src/app/flow/app/voice/page.tsx
++++ b/apps/previews/src/app/flow/app/voice/page.tsx
+@@ -1,209 +1,6 @@
+-"use client";
++import { notFound } from "next/navigation";
+ 
+-import { clsx } from "clsx";
+-import { Download, Mic, PhoneOff, Play, Send, ShieldAlert, Wrench } from "lucide-react";
+-import { useCallback, useEffect, useRef, useState } from "react";
+-import { LiveProviderPicker, SaveVoiceSession, VoiceHistory, type LiveChoice } from "@/components/flow/live-voice";
+-import { Chip, FBtn, FSwitch, Glass, GHead, Heading, Orb, finputAuto } from "@/components/flow/ui";
+-import { VoicePicker, type VoiceChoice } from "@/components/flow/voice-picker";
+-import { kokoro } from "@/lib/voice/kokoro";
+-import type { LatencyStat } from "@/lib/voice/summary";
+-import { useVoiceLab } from "@/lib/voice/use-voice-lab";
+-
+-const ms = (v: number | null | undefined) => (v === null || v === undefined ? "—" : `${v} ms`);
+-const pct = (v: number) => `${Math.round(v * 100)}%`;
+-
+-// Matching the recogniser to the caller's accent noticeably improves recognition.
+-const STT_LANGS = [
+-  { id: "en-GB", label: "English (UK)" }, { id: "en-IN", label: "English (India)" }, { id: "en-US", label: "English (US)" },
+-  { id: "en-IE", label: "English (Ireland)" }, { id: "en-AU", label: "English (Australia)" }, { id: "en-ZA", label: "English (South Africa)" },
+-];
+-
+-const PHASE_LABEL: Record<string, string> = { idle: "Not connected", listening: "Listening", user_speaking: "Caller speaking", thinking: "Thinking", speaking: "Agent speaking", ended: "Call ended" };
+-
+-function Stat({ label, s, hint }: { label: string; s: LatencyStat; hint: string }) {
+-  return (
+-    <div className="rounded-xl border border-flw-line/70 bg-flw-surface/50 p-3" title={hint}>
+-      <div className="text-[11px] text-flw-mute">{label}</div>
+-      <div className="mt-0.5 font-mono text-lg">{ms(s.p50)}</div>
+-      <div className="font-mono text-[10px] text-flw-mute">p95 {ms(s.p95)} · n={s.n}</div>
+-    </div>
+-  );
++// This release only includes the authenticated Studio text simulator.
++export default function DisabledMediaRoute() {
++  notFound();
+ }
+-
+-export default function VoiceLab() {
+-  const lab = useVoiceLab();
+-  const [useMic, setUseMic] = useState(false);
+-  const [audio, setAudio] = useState(true);
+-  const [text, setText] = useState("");
+-  const [live, setLive] = useState<LiveChoice>(undefined);
+-  const [voice, setVoice] = useState<VoiceChoice>({ engine: "browser" });
+-  const [sttLang, setSttLang] = useState("en-GB");
+-  const [preparing, setPreparing] = useState<string | null>(null);
+-  const [prepError, setPrepError] = useState<string | null>(null);
+-  useEffect(() => {
+-    const l = navigator.language;
+-    if (STT_LANGS.some((x) => x.id === l)) setSttLang(l);
+-  }, []);
+-  const useKokoro = audio && !live?.voice && voice.engine === "kokoro";
+-  // Load the on-device voice before the call starts, so the first reply isn't stuck behind a download.
+-  const startCall = async () => {
+-    setPrepError(null);
+-    if (useKokoro) {
+-      const off = kokoro().onProgress((p) => setPreparing(p.total ? `Loading voice ${Math.round((p.loaded / p.total) * 100)}%` : "Loading voice…"));
+-      try { await kokoro().load(); }
+-      catch (e) { setPrepError(`The Kokoro voice couldn’t load (${e instanceof Error ? e.message : "error"}). Using the browser voice instead.`); setVoice({ engine: "browser" }); off(); setPreparing(null); return void lab.start({ mic: useMic, audio, live, voice: { engine: "browser" }, sttLang }); }
+-      off();
+-      setPreparing(null);
+-    }
+-    void lab.start({ mic: useMic, audio, live, voice, sttLang });
+-  };
+-  const onLive = useCallback((c: LiveChoice) => setLive(c), []);
+-  useEffect(() => { if (lab.ended) window.dispatchEvent(new Event("voxera:voice-ended")); }, [lab.ended]);
+-  const end = useRef<HTMLDivElement>(null);
+-  useEffect(() => { end.current?.scrollIntoView({ block: "nearest" }); }, [lab.lines, lab.partial]);
+-  useEffect(() => { if (lab.support.stt && lab.support.mic) setUseMic(true); }, [lab.support.stt, lab.support.mic]);
+-
+-  const level = lab.phase === "speaking" ? 0.55 : lab.phase === "user_speaking" ? Math.min(1, 0.3 + lab.mic.rms * 10) : lab.phase === "thinking" ? 0.25 : lab.active ? Math.min(0.4, lab.mic.rms * 10) : 0.06;
+-  const s = lab.summary;
+-  const exportJson = () => {
+-    const blob = new Blob([JSON.stringify({ exported_at: new Date().toISOString(), providers: lab.providers, summary: s, turns: lab.turns, note: "Measured in the browser with browser speech engines and a rule-based brain." }, null, 2)], { type: "application/json" });
+-    const a = document.createElement("a");
+-    a.href = URL.createObjectURL(blob);
+-    a.download = `voxera-voice-session-${Date.now()}.json`;
+-    a.click();
+-    URL.revokeObjectURL(a.href);
+-  };
+-  // Meter scale: -80 dB … 0 dB.
+-  const pos = (db: number) => `${Math.min(100, Math.max(0, ((db + 80) / 80) * 100))}%`;
+-
+-  return (
+-    <>
+-      <Heading kicker="Voice lab · real-time engine" title="Talk to your receptionist">
+-        <Chip tone={live ? "pink" : "amber"}>{live ? "live providers · metered" : "browser engines · rule-based brain"}</Chip>
+-      </Heading>
+-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-[440px_1fr]">
+-        <Glass glow="violet" className="flex h-[calc(100vh-170px)] min-h-[600px] flex-col">
+-          <div className="flex items-center gap-4 border-b border-flw-line/70 p-4">
+-            <Orb level={level} size={72} />
+-            <div className="min-w-0 flex-1">
+-              <div className="font-display font-medium" data-testid="voice-phase">{PHASE_LABEL[lab.phase]}</div>
+-              <div className="truncate font-mono text-[11px] text-flw-mute">{lab.ended ? lab.ended : lab.active ? (lab.providers.typedOnly ? "typed input · speak or type to interrupt" : "speak any time — interrupting works") : "voice pipeline idle"}</div>
+-            </div>
+-            {lab.active
+-              ? <FBtn onClick={lab.end} aria-label="End call" className="border-flw-pink/60 text-flw-pink"><PhoneOff size={15} /></FBtn>
+-              : <FBtn variant="glow" disabled={!!preparing} onClick={() => void startCall()}><Play size={14} /> {preparing ?? "Start call"}</FBtn>}
+-          </div>
+-          {!lab.active && (
+-            <div className="max-h-[55%] shrink-0 space-y-2 overflow-y-auto border-b border-flw-line/70 p-4 text-sm">
+-              <label className="flex items-center justify-between gap-3"><span className="flex items-center gap-2"><Mic size={14} /> Use microphone {!lab.support.stt && <span className="text-xs text-flw-mute">(not supported here — use Chrome or Edge)</span>}</span><FSwitch label="Use microphone" on={useMic && lab.support.stt} onChange={setUseMic} /></label>
+-              <label className="flex items-center justify-between gap-3"><span>Speak replies aloud</span><FSwitch label="Speak replies aloud" on={audio} onChange={setAudio} /></label>
+-              {useMic && lab.support.stt && (
+-                <label className="flex items-center justify-between gap-3"><span>Your English</span>
+-                  <select aria-label="Speech recognition language" value={sttLang} onChange={(e) => setSttLang(e.target.value)} className={finputAuto}>
+-                    {STT_LANGS.map((l) => <option key={l.id} value={l.id}>{l.label}</option>)}
+-                  </select>
+-                </label>
+-              )}
+-              {audio && !live?.voice && <VoicePicker value={voice} onChange={setVoice} />}
+-              {prepError && <p role="alert" className="text-xs text-flw-pink">{prepError}</p>}
+-              <LiveProviderPicker onChange={onLive} disabled={lab.active} />
+-              <p className="text-xs leading-relaxed text-flw-mute">{live ? "Your words are sent to VOXERA’s API and on to the live providers you switched on; transcripts are not stored, only usage counts." : "Nothing is sent to VOXERA and nothing is recorded."} With the microphone on, your browser’s own speech recogniser is used — in Chrome that sends your audio to Google’s servers to transcribe; other browsers may process it on the device or remotely. Use headphones so the agent’s voice isn’t mistaken for yours.</p>
+-            </div>
+-          )}
+-          <div className="flex-1 space-y-2.5 overflow-y-auto p-4" aria-live="polite">
+-            {!lab.lines.length && !lab.active && <p className="text-sm text-flw-mute">Start a call, then talk (or type) as the caller. Try booking a cut, asking about parking, or interrupting the agent mid-sentence.</p>}
+-            {lab.lines.map((l) =>
+-              l.kind === "caller" ? <div key={l.id} className="ml-auto max-w-[82%] rounded-2xl rounded-br-md bg-flw-line/70 px-3.5 py-2 text-sm">{l.text}<span className="ml-2 font-mono text-[9px] text-flw-mute">{l.input === "voice" ? "🎙" : "⌨"}</span></div>
+-              : l.kind === "agent" ? <div key={l.id} className={clsx("max-w-[88%] rounded-2xl rounded-bl-md border px-3.5 py-2 text-sm", l.interrupted ? "border-flw-amber/50 bg-flw-amber/5 text-flw-mute line-through decoration-flw-amber/40" : "border-flw-violet/40 bg-flw-violet/10", !l.done && !l.interrupted && "flw-glow")}>{l.text}{l.interrupted && <span className="ml-1 font-mono text-[10px] text-flw-amber no-underline">✂ interrupted</span>}</div>
+-              : l.kind === "tool" ? <div key={l.id} className={clsx("flex items-center gap-2 font-mono text-[11px]", l.ok ? "text-flw-cyan" : "text-flw-pink")}><Wrench size={12} />{l.name} {l.ok ? "✓" : "✗"} <span className="truncate text-flw-mute">{l.result}</span></div>
+-              : l.kind === "guardrail" ? <div key={l.id} className="flex items-start gap-2 font-mono text-[11px] text-flw-amber"><ShieldAlert size={12} className="mt-0.5" />{l.rule}</div>
+-              : l.kind === "citation" ? <div key={l.id} className="font-mono text-[10px] text-flw-mute">§ {l.title} v{l.version}</div>
+-              : <div key={l.id} role={l.level === "error" ? "alert" : undefined} className={clsx("text-center font-mono text-[10px]", l.level === "error" ? "text-flw-pink" : l.level === "warn" ? "text-flw-amber" : "text-flw-mute")}>{l.text}</div>,
+-            )}
+-            {lab.partial && <div className="ml-auto max-w-[82%] rounded-2xl rounded-br-md border border-dashed border-flw-line px-3.5 py-2 text-sm italic text-flw-mute" data-testid="partial">{lab.partial}…</div>}
+-            <div ref={end} />
+-          </div>
+-          <form onSubmit={(e) => { e.preventDefault(); lab.type(text); setText(""); }} className="flex items-center gap-2 border-t border-flw-line/70 p-3">
+-            <input aria-label="Type as the caller" value={text} onChange={(e) => setText(e.target.value)} disabled={!lab.active} placeholder={lab.active ? "Type as the caller (interrupts too)…" : "Start a call first"} className="min-w-0 flex-1 rounded-xl border border-flw-line bg-flw-bg/70 px-3 py-2 text-sm outline-none focus:border-flw-cyan disabled:opacity-50" />
+-            <FBtn type="submit" variant="glow" aria-label="Send" disabled={!lab.active || !text.trim()}><Send size={14} /></FBtn>
+-          </form>
+-        </Glass>
+-
+-        <div className="min-w-0 space-y-4">
+-          <Glass>
+-            <GHead title="Latency — measured this session" right={<div className="flex items-center gap-2"><SaveVoiceSession lab={lab} /><FBtn onClick={exportJson} disabled={!lab.turns.length} aria-label="Export metrics"><Download size={13} /></FBtn></div>} />
+-            <div className="grid grid-cols-2 gap-2 p-4 md:grid-cols-4">
+-              <div className="rounded-xl border border-flw-cyan/40 bg-flw-cyan/5 p-3"><div className="text-[11px] text-flw-mute">Time to first audio</div><div className="mt-0.5 font-mono text-lg" data-testid="ttfa">{ms(s.timeToFirstAudioMs)}</div><div className="font-mono text-[10px] text-flw-mute">call start → greeting</div></div>
+-              <Stat label="End-to-end" s={s.e2eMs} hint="End of caller speech (or send, for typed) → first agent audio" />
+-              <Stat label="Speech recognition" s={s.sttMs} hint="End of speech (voice activity) → final transcript" />
+-              <Stat label="Brain first output" s={s.brainFirstMs} hint="Transcript → first response chunk" />
+-              <Stat label="Synthesis start" s={s.ttsFirstMs} hint="Sentence handed to TTS → audio starts" />
+-              <Stat label="Barge-in recovery" s={s.bargeInRecoveryMs} hint="Caller starts speaking → agent audio stops" />
+-              <div className="rounded-xl border border-flw-line/70 bg-flw-surface/50 p-3"><div className="text-[11px] text-flw-mute">Failures (stt / brain / tts)</div><div className="mt-0.5 font-mono text-lg">{pct(s.failureRate.stt)} / {pct(s.failureRate.brain)} / {pct(s.failureRate.tts)}</div><div className="font-mono text-[10px] text-flw-mute">{s.turns} turns · {s.bargeIns} barge-ins · {s.fallbacks} fallbacks</div></div>
+-              <div className="rounded-xl border border-flw-line/70 bg-flw-surface/50 p-3"><div className="text-[11px] text-flw-mute">Cost per call minute</div><div className="mt-0.5 font-mono text-lg">{s.costPerMinGbp === null ? "metered" : `£${s.costPerMinGbp.toFixed(3)}`}</div><div className="font-mono text-[10px] text-flw-mute">{s.costPerMinGbp === null ? "live usage counted on the Usage page" : "browser engines are free"}</div></div>
+-            </div>
+-            <div className="overflow-x-auto px-4 pb-4">
+-              <table className="w-full font-mono text-[11px]" data-testid="turn-table">
+-                <thead className="text-flw-mute"><tr>{["#", "input", "stt", "brain", "tts", "e2e", "barge-in", "notes"].map((h) => <th key={h} className="py-1 text-left font-normal">{h}</th>)}</tr></thead>
+-                <tbody>{lab.turns.slice(-10).map((t, i) => (
+-                  <tr key={i} className="border-t border-flw-line/50">
+-                    <td className="py-1">{t.turn}</td><td>{t.input}</td><td>{ms(t.sttMs)}</td><td>{ms(t.brainFirstMs)}</td><td>{ms(t.ttsFirstMs)}</td><td>{ms(t.e2eMs)}</td>
+-                    <td className={t.interrupted ? "text-flw-amber" : ""}>{t.interrupted ? ms(t.bargeInRecoveryMs) : "—"}</td>
+-                    <td className="text-flw-pink">{[...t.failures.map((f) => `${f} failed`), ...t.fallbacks].join(", ")}</td>
+-                  </tr>
+-                ))}</tbody>
+-              </table>
+-              <p className="mt-2 text-[11px] leading-relaxed text-flw-mute">Measured live with <code>performance.now()</code>. These figures describe your browser’s speech engines and the local rule-based brain — they are not benchmarks of the hosted providers planned for phone calls, which will be measured the same way once they’re connected.</p>
+-            </div>
+-          </Glass>
+-
+-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+-            <Glass>
+-              <GHead title="Pipeline & failure drills" />
+-              <dl className="space-y-1.5 p-4 text-xs">
+-                {([["Speech-to-text", lab.providers.stt], ["Brain", lab.providers.brain], ["Text-to-speech", lab.providers.tts]] as const).map(([k, v]) => <div key={k} className="flex justify-between gap-3"><dt className="text-flw-mute">{k}</dt><dd className="truncate text-right" data-testid={`provider-${k}`}>{v}</dd></div>)}
+-              </dl>
+-              <div className="space-y-2 border-t border-flw-line/70 p-4 text-sm">
+-                <label className="flex items-center justify-between gap-3">Brain provider
+-                  <select aria-label="Brain fault" value={lab.faults.brain} onChange={(e) => lab.setFaults({ brain: e.target.value as "ok" | "error" | "hang" })} className={finputAuto}>
+-                    <option value="ok">healthy</option><option value="error">returns errors</option><option value="hang">stops responding</option>
+-                  </select>
+-                </label>
+-                <label className="flex items-center justify-between gap-3">Voice output fails<FSwitch label="Fail text-to-speech" on={lab.faults.tts} onChange={(b) => lab.setFaults({ tts: b })} /></label>
+-                <p className="text-[11px] text-flw-mute">Errors → recovery line, then the message-taking fallback after two in a row. A hung brain times out after 6 s. Failed speech switches to text-only output. None of these drills ever claim a booking.</p>
+-              </div>
+-            </Glass>
+-            <Glass>
+-              <GHead title="Voice activity & silence" right={<Chip tone={lab.mic.speaking ? "lime" : "mute"}>{lab.mic.speaking ? "speech" : "quiet"}</Chip>} />
+-              <div className="p-4">
+-                <div className="relative h-3 overflow-hidden rounded-full bg-flw-line/60" aria-label="Microphone level">
+-                  <div className="absolute inset-y-0 left-0 bg-gradient-to-r from-flw-cyan to-flw-violet transition-[width] duration-75" style={{ width: pos(lab.mic.db) }} />
+-                  <div className="absolute inset-y-0 w-0.5 bg-flw-mute" style={{ left: pos(lab.mic.floorDb) }} title="noise floor" />
+-                  <div className="absolute inset-y-0 w-0.5 bg-flw-amber" style={{ left: pos(lab.mic.floorDb + lab.vadCfg.thresholdDb) }} title="speech threshold" />
+-                </div>
+-                <div className="mt-1.5 flex justify-between font-mono text-[10px] text-flw-mute"><span>level {lab.mic.db.toFixed(0)} dB</span><span>noise floor {lab.mic.floorDb.toFixed(0)} dB</span></div>
+-                <label className="mt-3 block text-xs">Speech threshold above noise: {lab.vadCfg.thresholdDb} dB
+-                  <input type="range" min={6} max={24} value={lab.vadCfg.thresholdDb} onChange={(e) => lab.updateVad({ thresholdDb: Number(e.target.value) })} className="w-full accent-[rgb(var(--flw-cyan))]" />
+-                </label>
+-                <label className="block text-xs">End-of-speech silence: {lab.vadCfg.hangoverMs} ms
+-                  <input type="range" min={300} max={1500} step={50} value={lab.vadCfg.hangoverMs} onChange={(e) => lab.updateVad({ hangoverMs: Number(e.target.value) })} className="w-full accent-[rgb(var(--flw-cyan))]" />
+-                </label>
+-                <p className="mt-1 text-[11px] text-flw-mute">The noise floor adapts to the room, so steady background noise isn’t treated as speech. After 12 s of silence the agent checks you’re still there; after another 12 s it ends the call.</p>
+-              </div>
+-            </Glass>
+-          </div>
+-          <VoiceHistory />
+-          {lab.simState && (
+-            <Glass>
+-              <GHead title="Conversation state" />
+-              <dl className="grid grid-cols-2 gap-x-6 gap-y-1 p-4 font-mono text-[11px] sm:grid-cols-4">
+-                {[["stage", lab.simState.stage], ["service", lab.simState.serviceId ?? "—"], ["customer", lab.simState.customerName ?? "—"], ["bookings", lab.simState.bookings.length]].map(([k, v]) => <div key={String(k)} className="flex justify-between gap-2"><dt className="text-flw-mute">{k}</dt><dd>{String(v)}</dd></div>)}
+-              </dl>
+-            </Glass>
+-          )}
+-        </div>
+-      </div>
+-    </>
+-  );
+-}
+diff --git a/apps/previews/src/app/flow/page.tsx b/apps/previews/src/app/flow/page.tsx
+--- a/apps/previews/src/app/flow/page.tsx
++++ b/apps/previews/src/app/flow/page.tsx
+@@ -29,7 +29,7 @@
+           <p className="mt-6 max-w-xl text-lg text-flw-mute">A visual studio for conversations, tools, knowledge and hand-offs. Watch each call move through your flow — every tool call, every guardrail, in real time.</p>
+           <div className="mt-8 flex flex-wrap gap-3">
+             <Link href="/flow/enter" className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-flw-violet to-flw-cyan px-5 py-3 font-medium text-flw-bg">Open the studio <ArrowRight size={16} /></Link>
+-            <Link href="/flow/app/simulate" className="inline-flex items-center gap-2 rounded-xl border border-flw-line px-5 py-3 hover:border-flw-cyan">Run a simulation</Link>
++            <Link href="/flow/app/studio" className="inline-flex items-center gap-2 rounded-xl border border-flw-line px-5 py-3 hover:border-flw-cyan">Open text testing</Link>
+           </div>
+         </div>
+         <div className="hidden lg:block"><Orb level={i % 2 ? 0.9 : 0.3} size={220} /></div>
+diff --git a/apps/previews/src/components/atelier/shell.tsx b/apps/previews/src/components/atelier/shell.tsx
+--- a/apps/previews/src/components/atelier/shell.tsx
++++ b/apps/previews/src/components/atelier/shell.tsx
+@@ -3,7 +3,7 @@
+ import { clsx } from "clsx";
+ import { AnimatePresence, motion } from "framer-motion";
+ import {
+-  Activity, BookOpenText, CalendarDays, Home, LineChart, Link2, MessagesSquare, Mic2, NotebookPen, Search, Sparkles, Users, Waypoints, Wallet,
++  Activity, BookOpenText, CalendarDays, Home, LineChart, Link2, MessagesSquare, Mic2, NotebookPen, Search, Users, Waypoints, Wallet,
+ } from "lucide-react";
+ import Link from "next/link";
+ import { usePathname, useRouter } from "next/navigation";
+@@ -30,7 +30,6 @@
+     { href: "/atelier/studio/voice", label: "Voice & manner", icon: Mic2, key: "6" },
+     { href: "/atelier/studio/flow", label: "Conversation map", icon: Waypoints, key: "7" },
+     { href: "/atelier/studio/knowledge", label: "Notebook", icon: NotebookPen, key: "8" },
+-    { href: "/atelier/studio/rehearse", label: "Rehearse", icon: Sparkles, key: "9" },
+   ]},
+   { name: "House", items: [
+     { href: "/atelier/studio/connections", label: "Connections", icon: Link2, key: "" },
+diff --git a/apps/previews/src/components/command/live-ops.tsx b/apps/previews/src/components/command/live-ops.tsx
+--- a/apps/previews/src/components/command/live-ops.tsx
++++ b/apps/previews/src/components/command/live-ops.tsx
+@@ -45,7 +45,7 @@
+       {head}
+       {d.isNew && <div className="mb-4">{setup}</div>}
+       <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
+-        <Stat label="Calls" value="—" sub="no phone line connected yet" />
++        <Stat label="Calls" value="—" sub="phone unavailable in this preview" />
+         <Stat label="Bookings · next 7 days" value={d.next7Days} sub={`${d.upcoming.length} upcoming in total`} tone="violet" />
+         <Stat label="Booked by AI" value={d.bookedByAi} sub="of the upcoming bookings" tone="cyan" />
+         <Stat label="Waiting on the desk" value={d.waiting.length} sub={d.urgent ? `${d.urgent} urgent` : "no urgent cases"} tone={d.waiting.length ? "warn" : "text"} href="/flow/app/desk" />
+@@ -70,7 +70,7 @@
+                 </tbody>
+               </table>
+             </div>
+-          ) : <p className="px-4 py-6 text-sm text-cmd-mute">No bookings yet. They appear here as soon as your receptionist or your team books someone in.</p>}
++          ) : <p className="px-4 py-6 text-sm text-cmd-mute">Real bookings are unavailable in this text-only preview.</p>}
+         </Panel>
+         <Panel title="Desk queue" action={<Link href="/flow/app/desk" className="font-mono text-[11px] text-cmd-violet hover:underline">open desk ↗</Link>}>
+           {d.waiting.length ? (
+@@ -90,7 +90,7 @@
+         <Panel title="Calls">
+           <div className="flex items-start gap-3">
+             <PhoneOff size={18} className="mt-0.5 text-cmd-mute" />
+-            <p className="text-sm text-cmd-mute" data-testid="cmd-no-calls">No calls yet. Call volume, outcomes and transcripts appear here once a phone line is connected. Until then, try your receptionist in the <Link href="/flow/app/voice" className="text-cmd-violet hover:underline">voice lab ↗</Link>.</p>
++            <p className="text-sm text-cmd-mute" data-testid="cmd-no-calls">Phone calls are unavailable in this text-only preview. Open typed testing in <Link href="/flow/app/studio" className="text-cmd-violet hover:underline">Agent Studio ↗</Link>.</p>
+           </div>
+           {d.voiceSessions.length > 0 && (
+             <div className="mt-4">
+diff --git a/apps/previews/src/components/command/shell.tsx b/apps/previews/src/components/command/shell.tsx
+--- a/apps/previews/src/components/command/shell.tsx
++++ b/apps/previews/src/components/command/shell.tsx
+@@ -28,7 +28,6 @@
+   { group: "Build", items: [
+     { href: "/command/agents", label: "Agent config", icon: Bot, key: "5" },
+     { href: "/command/knowledge", label: "Knowledge", icon: BookOpen, key: "6" },
+-    { href: "/command/simulator", label: "Simulator", icon: FlaskConical, key: "7" },
+   ]},
+   { group: "Admin", items: [
+     { href: "/command/integrations", label: "Integrations", icon: Plug, key: "8" },
+diff --git a/apps/previews/src/components/flow/live-pulse.tsx b/apps/previews/src/components/flow/live-pulse.tsx
+--- a/apps/previews/src/components/flow/live-pulse.tsx
++++ b/apps/previews/src/components/flow/live-pulse.tsx
+@@ -71,7 +71,7 @@
+                 {a.source === "ai_receptionist" && <Chip tone="cyan">AI</Chip>}
+               </li>
+             ))}
+-            {!d.upcoming.length && <li className="p-4 text-sm text-flw-mute">No {T.bookings} yet. They appear here as soon as your receptionist or your team books a {T.customer} in.</li>}
++            {!d.upcoming.length && <li className="p-4 text-sm text-flw-mute">Real bookings are unavailable in this text-only preview.</li>}
+           </ul>
+         </Glass>
+         <Glass>
+@@ -83,7 +83,7 @@
+         </Glass>
+       </div>
+       <Glass className="mt-4 p-5">
+-        <div className="flex items-start gap-3"><PhoneOff size={18} className="mt-0.5 text-flw-mute" /><p className="text-sm text-flw-mute">No calls yet — call volume, outcomes and transcripts appear once a phone line is connected. Meanwhile, talk to your receptionist in the <Link href="/flow/app/voice" className="text-flw-cyan hover:underline">Voice lab</Link>.</p></div>
++        <div className="flex items-start gap-3"><PhoneOff size={18} className="mt-0.5 text-flw-mute" /><p className="text-sm text-flw-mute">Phone calls are unavailable in this text-only preview. Test a typed conversation in <Link href="/flow/app/studio" className="text-flw-cyan hover:underline">Agent Studio</Link>.</p></div>
+       </Glass>
+     </>
+   );
+diff --git a/apps/previews/src/components/flow/setup-assistant.tsx b/apps/previews/src/components/flow/setup-assistant.tsx
+--- a/apps/previews/src/components/flow/setup-assistant.tsx
++++ b/apps/previews/src/components/flow/setup-assistant.tsx
+@@ -286,7 +286,7 @@
+           ))}
+         </ul>
+         <div className="space-y-1.5 border-t border-flw-line/70 p-4 text-xs text-flw-mute">
+-          <p className="flex items-center gap-1.5"><Sparkles size={12} /> {aiAvailable ? "AI chat takes free-form answers." : "Free guided mode. With an AI model connected on the server (Claude, Gemini, Groq…), the assistant also understands free-form chat."}</p>
++          <p className="flex items-center gap-1.5"><Sparkles size={12} /> {aiAvailable ? "AI chat takes free-form answers." : "Free guided mode. Provider-powered chat is unavailable in this text-only preview."}</p>
+           <p>Everything is saved straight to your workspace. To change something later, just tell the assistant (“we&rsquo;re closed on Mondays now”) and say “undo” if it&rsquo;s wrong — or edit it in <Link href="/flow/app/workspace" className="text-flw-cyan hover:underline">Workspace</Link>.</p>
+         </div>
+       </Glass>
+diff --git a/apps/previews/src/components/flow/shell.tsx b/apps/previews/src/components/flow/shell.tsx
+--- a/apps/previews/src/components/flow/shell.tsx
++++ b/apps/previews/src/components/flow/shell.tsx
+@@ -2,7 +2,7 @@
+ 
+ import { clsx } from "clsx";
+ import { AnimatePresence, motion } from "framer-motion";
+-import { Activity, BarChart3, Bot, BookOpen, Languages, Building2, CalendarRange, ChevronDown, Gauge, Headset, LineChart, LogOut, MessagesSquare, Mic, Palette, Rocket, Plug, Plus, Search, Sparkles, Users, Waypoints, Workflow, Wand2 } from "lucide-react";
++import { Activity, BarChart3, Bot, BookOpen, Languages, Building2, CalendarRange, ChevronDown, Gauge, Headset, LineChart, LogOut, MessagesSquare, Palette, Rocket, Plug, Plus, Search, Users, Waypoints, Workflow, Wand2 } from "lucide-react";
+ import Link from "next/link";
+ import { usePathname, useRouter } from "next/navigation";
+ import { useEffect, useMemo, useState } from "react";
+@@ -21,8 +21,6 @@
+   { href: "/flow/app/canvas", label: "Canvas", icon: Waypoints, key: "6" },
+   { href: "/flow/app/studio", label: "Agent Studio", icon: Workflow, key: "" },
+   { href: "/flow/app/agent", label: "Agent", icon: Bot, key: "7" },
+-  { href: "/flow/app/simulate", label: "Simulate", icon: Sparkles, key: "8" },
+-  { href: "/flow/app/voice", label: "Voice lab", icon: Mic, key: "" },
+   { href: "/flow/app/languages", label: "Languages", icon: Languages, key: "" },
+   { href: "/flow/app/knowledge", label: "Knowledge", icon: BookOpen, key: "9" },
+   { href: "/flow/app/integrations", label: "Tools", icon: Plug, key: "" },
+@@ -33,7 +31,7 @@
+ ];
+ 
+ // Pages whose records only exist as demo data until later phases add the tables.
+-const DEMO_BACKED = ["/flow/app/live", "/flow/app/insights", "/flow/app/calls", "/flow/app/calendar", "/flow/app/knowledge", "/flow/app/simulate", "/flow/app/canvas"];
++const DEMO_BACKED = ["/flow/app/live", "/flow/app/insights", "/flow/app/calls", "/flow/app/calendar", "/flow/app/knowledge", "/flow/app/canvas"];
+ 
+ function WorkspaceMenu() {
+   const router = useRouter();
+diff --git a/apps/previews/src/lib/live/dashboard.ts b/apps/previews/src/lib/live/dashboard.ts
+--- a/apps/previews/src/lib/live/dashboard.ts
++++ b/apps/previews/src/lib/live/dashboard.ts
+@@ -103,7 +103,7 @@
+     const get = <T,>(p: string, fallback: T) => api<T>(p).catch(() => fallback);
+     try {
+       const profile = await api<BusinessProfile>(`${b}/business-profile`); // the one call that must work
+-      const [settings, hours, services, agents, members, appointments, queue, inProgress, resolved, team, usage, voiceSessions] = await Promise.all([
++      const [settings, hours, services, agents, members, appointments, queue, inProgress, resolved, team, usage] = await Promise.all([
+         get<WorkspaceSettings | null>(`${b}/settings`, null),
+         get<{ intervals: HoursInterval[] }>(`${b}/office-hours`, { intervals: [] }),
+         get<Service[]>(`${b}/services`, []),
+@@ -115,9 +115,8 @@
+         get<DeskCase[]>(`${b}/cases?status=resolved&limit=100`, []),
+         get<DeskMember[]>(`${b}/desk/team`, []),
+         get<UsageSummary | null>(`${b}/usage/summary?month=${month}`, null),
+-        get<VoiceTestSession[]>(`${b}/voice-sessions?limit=5`, []),
+       ]);
+-      setData(summarise({ profile, settings, hours: hours.intervals, services, agents, members, appointments, queue, inProgress, resolved, team, usage, voiceSessions }));
++      setData(summarise({ profile, settings, hours: hours.intervals, services, agents, members, appointments, queue, inProgress, resolved, team, usage, voiceSessions: [] }));
+       setError(null);
+     } catch (e) {
+       setError(e instanceof Error ? e.message : "Couldn't load your workspace");
+diff --git a/apps/previews/src/lib/server/text-scope.ts b/apps/previews/src/lib/server/text-scope.ts
+new file mode 100644
+--- /dev/null
++++ b/apps/previews/src/lib/server/text-scope.ts
+@@ -0,0 +1,14 @@
++// Defense in depth for the immutable text-only cut. API policy remains authoritative.
++export function restrictedTextProxyPath(method: string, segments: string[]): boolean {
++  if (segments.some((p) => !/^[a-z0-9_-]+$/i.test(p))) return true;
++  const [group, , family, ...rest] = segments.map((p) => p.toLowerCase());
++  if (group === "worker") return true;
++  if (group !== "orgs") return false;
++  const read = method === "GET" || method === "HEAD";
++  if (family === "live") {
++    const action = rest.join("/");
++    return !(read && (action === "status" || action === "setup-assistant/status"));
++  }
++  if (family === "voice-sessions") return true;
++  return !read && ["appointments", "cases", "usage-events", "billing", "integrations"].includes(family);
++}
+diff --git a/qa/check_text_scope.py b/qa/check_text_scope.py
+new file mode 100644
+--- /dev/null
++++ b/qa/check_text_scope.py
+@@ -0,0 +1,115 @@
++"""ASGI-only check, run from services/api with the existing locked test environment."""
++from unittest.mock import Mock, patch
++from uuid import UUID
++
++from fastapi import HTTPException
++from fastapi.testclient import TestClient
++from pydantic import ValidationError
++
++from app import main, text_scope
++from app.config import get_settings
++from app.routers import calls, live
++from app.worker_auth import mint
++
++ORG = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
++CALL = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
++V1 = f"/v1/orgs/{ORG}"
++DENY = [
++    ("GET", f"{V1}/live/greeting"), ("GET", f"{V1}/live/greeting/"),
++    ("GET", f"{V1}/l%69ve/greeting"), ("POST", f"{V1}/live/brain"),
++    ("POST", f"{V1}/live/tts"), ("POST", f"{V1}/live/setup-assistant"),
++    ("PUT", f"{V1}/live/status"), ("GET", f"{V1}/live/unknown"),
++    ("POST", f"{V1}/voice-sessions"), ("GET", f"{V1}/voice-sessions/{CALL}"),
++    ("POST", f"{V1}/appointments"), ("POST", f"{V1}/appointments/{CALL}/cancel"),
++    ("POST", f"{V1}/cases"), ("POST", f"{V1}/cases/{CALL}/acknowledge"),
++    ("POST", f"{V1}/usage-events"), ("POST", f"{V1}/billing/portal"),
++    ("POST", "/v1/worker/live/brain"), ("POST", "/v1/worker/calls"),
++    ("POST", f"/v1/worker/calls/{CALL}/end"), ("GET", "/v1/worker/voice/policy"),
++]
++TERMINAL = [
++    (calls.add_events, (UUID(CALL), calls.CallEventsIn(events=[calls.CallEventIn(kind="system")]))),
++    (calls.end_call, (UUID(CALL), calls.CallEndIn())),
++    (calls.delete_call, (UUID(CALL),)),
++    (calls.get_call, (UUID(CALL),)),
++]
++
++
++def die(*args, **kwargs):
++    raise AssertionError("blocked request touched an effects boundary")
++
++
++def run() -> None:
++    s = get_settings()
++    assert s.env == "test" and ":9/never-connect" in s.database_url
++    assert s.anthropic_api_key and s.elevenlabs_api_key and s.worker_secret
++    assert min(s.live_llm_tokens_global_month, s.live_tts_chars_global_month) > 0
++    headers = {"x-role": "owner", "x-voxera-mode": "live", "x-provider-ready": "true"}
++    # A real fixture-signed token is enough to distinguish this from a missing-key denial.
++    tokens = [
++        mint(UUID(ORG), mode=mode, channel=channel, call_ref=CALL if channel == "phone" else None)
++        for mode, channel in (("test", "simulated"), ("live", "phone"))
++    ]
++    with (
++        patch.object(main, "SessionLocal", die),
++        patch.object(live, "_llm_ready", die),
++        patch.object(live, "_tts_ready", die),
++        patch.object(live.budget_mod, "reserve", die),
++        patch.object(live.budget_mod, "charge", die),
++        patch.object(main.deploy_env, "expected", return_value="staging"),
++    ):
++        app = main.create_app()
++        for base in ("", "/pair"):
++            client = TestClient(app, root_path=base, raise_server_exceptions=True)
++            for method, path in DENY:
++                for token in tokens:
++                    response = client.request(
++                        method, f"{base}{path}?mode=live&allow=true",
++                        headers={**headers, "authorization": f"Bearer {token}"},
++                        content="{unparseable", follow_redirects=False,
++                    )
++                    assert response.status_code == 404 and response.json()["detail"] == text_scope.UNAVAILABLE, (
++                        method, path, response.status_code, response.text
++                    )
++    status_app = main.create_app()
++    for route in status_app.routes:
++        if getattr(route, "endpoint", None) in {live.live_status, live.setup_status}:
++            status_app.dependency_overrides[route.dependant.dependencies[0].call] = lambda: object()
++    with patch.object(live, "_llm_ready", die), patch.object(live, "_tts_ready", die):
++        client = TestClient(status_app)
++        data = client.get(f"{V1}/live/status").json()
++        assert {key: data[key]["available"] for key in ("llm", "tts")} == {"llm": False, "tts": False}
++        assert client.get(f"{V1}/live/setup-assistant/status").json() == {"ai": False}
++    for channel in ("web", "phone"):
++        try:
++            calls.CallStartIn(channel=channel)
++            raise AssertionError("non-simulated channel admitted")
++        except ValidationError:
++            pass
++    assert calls.CallStartIn().channel == "simulated"
++    for fn, args in TERMINAL:
++        for channel in ("phone", "web"):
++            ctx = Mock(org_id=UUID(ORG))
++            db = Mock()
++            kwargs = {"request": Mock()} if fn in {calls.end_call, calls.delete_call} else {}
++            with (
++                patch.object(calls.calls_mod, "get", return_value=Mock(channel=channel)) as get,
++                patch.object(calls.calls_mod, "append", die),
++                patch.object(calls.calls_mod, "end", die),
++                patch.object(calls.calls_mod, "delete", die),
++            ):
++                try:
++                    fn(*args, ctx, db, **kwargs)
++                    raise AssertionError("non-simulated record mutated")
++                except HTTPException as exc:
++                    assert exc.status_code == 404
++                lock = {} if fn is calls.get_call else {"lock": True}
++                get.assert_called_once_with(db, UUID(ORG), UUID(CALL), **lock)
++                assert not db.method_calls
++    assert not text_scope.restricted_path("POST", f"{V1}/agents/{CALL}/flow/sessions")
++    assert not text_scope.restricted_path("POST", f"{V1}/agents/{CALL}/flow/sessions/{CALL}/turn")
++    assert not text_scope.restricted_path("POST", f"{V1}/agents/{CALL}/flow/tests/run")
++    print(f"{len(DENY)*4} API deny requests plus false-status and simulated-channel checks passed. No DB or provider.")
++
++
++if __name__ == "__main__":
++    run()
+diff --git a/qa/check_text_scope_paired.mjs b/qa/check_text_scope_paired.mjs
+new file mode 100644
+--- /dev/null
++++ b/qa/check_text_scope_paired.mjs
+@@ -0,0 +1,100 @@
++// Real synthetic members at both loopback origins. Run only on disposable 0016.
++import assert from "node:assert/strict";
++import { createRequire } from "node:module";
++
++const require = createRequire(import.meta.url);
++const { chromium } = require("playwright");
++const web = "http://localhost:3000";
++const api = "http://127.0.0.1:8000";
++const stamp = Date.now().toString(36);
++const password = "text scope fixture only, long enough";
++const browser = await chromium.launch();
++const accounts = [];
++const meter = [];
++async function hit(ctx, path, method = "GET", data, direct = false) {
++  const token = direct ? (await ctx.cookies(web)).find((c) => c.name === "vx_at")?.value : null;
++  if (direct) assert.ok(token, "fixture has a real authenticated session");
++  const res = await ctx.request.fetch((direct ? api : web + "/api") + path, {
++    method, ...(data ? { data } : {}),
++    headers: { "x-voxera-csrf": "1", ...(token ? { authorization: `Bearer ${token}` } : {}) },
++    maxRedirects: 0,
++  });
++  return { status: res.status(), body: await res.json().catch(() => null) };
++}
++async function signup(label) {
++  const ctx = await browser.newContext();
++  const email = `text-gate-${label}-${stamp}@e2e.example`;
++  const res = await ctx.request.post(web + "/api/session/signup", {
++    headers: { "x-voxera-csrf": "1" },
++    data: { email, password, full_name: `Synthetic ${label}`, organization_name: `Text Gate ${label} ${stamp}` },
++  });
++  assert.equal(res.status(), 201);
++  const account = { ctx, email };
++  accounts.push(account);
++  const own = await hit(ctx, "/v1/me/organizations");
++  assert.equal(own.status, 200);
++  account.org = own.body[0].organization.id;
++  return account;
++}
++try {
++  const owner = await signup("owner");
++  const staff = await signup("staff");
++  const o = `/v1/orgs/${owner.org}`;
++  const foreign = await hit(staff.ctx, `${o}/business-profile`, "GET", undefined, true);
++  assert.ok([403, 404].includes(foreign.status), "wrong tenant must not read real data");
++  const invite = await hit(owner.ctx, `${o}/invitations`, "POST", { email: staff.email, role: "staff" });
++  assert.equal(invite.status, 201);
++  const join = await hit(staff.ctx, "/v1/invitations/accept", "POST", { token: invite.body.token });
++  assert.equal(join.status, 200);
++  assert.equal(join.body.role, "staff");
++  assert.equal((await hit(staff.ctx, `${o}/business-profile`)).status, 200);
++  const blocked = [
++    ["GET", "live/greeting"], ["POST", "live/brain"], ["POST", "live/tts"],
++    ["POST", "live/setup-assistant"], ["POST", "voice-sessions"], ["POST", "appointments"], ["POST", "cases"],
++  ];
++  for (const person of [owner, staff]) {
++    const page = await person.ctx.newPage();
++    page.on("request", (r) => meter.push([r.method(), new URL(r.url()).pathname]));
++    for (const path of ["/flow/app/voice", "/flow/app/simulate", "/command/simulator", "/atelier/studio/rehearse"]) {
++      const response = await page.goto(web + path + "?provider=on");
++      assert.equal(response?.status(), 404);
++      assert.equal(response?.headers()["permissions-policy"], "microphone=(), camera=()");
++    }
++    for (const path of ["/flow/app/agent", "/atelier/studio/voice", "/command/agents"]) {
++      assert.equal((await page.goto(web + path, { waitUntil: "networkidle" }))?.status(), 200);
++      assert.equal(await page.getByRole("button", { name: /Play with browser voice|Play \(browser voice\)|^Preview /i }).count(), 0);
++    }
++    for (const direct of [false, true]) {
++      for (const [method, path] of blocked) {
++        const answer = await hit(person.ctx, `${o}/${path}`, method, method === "POST" ? {} : undefined, direct);
++        assert.equal(answer.status, 404, `${method} ${path} direct=${direct}`);
++        assert.equal(answer.body.detail, direct ? "Unavailable in this text-only release" : "Not found");
++      }
++      const setup = await hit(person.ctx, `${o}/live/setup-assistant/status`, "GET", undefined, direct);
++      assert.deepEqual(setup, { status: 200, body: { ai: false } });
++    }
++    await page.close();
++  }
++  const page = await owner.ctx.newPage();
++  page.on("request", (r) => meter.push([r.method(), new URL(r.url()).pathname]));
++  await page.goto(web + "/flow/app/setup", { waitUntil: "networkidle" });
++  await page.getByText("step by step · free").waitFor();
++  const save = page.waitForResponse((r) => r.url().endsWith(`${o}/business-profile`) && r.request().method() === "PUT");
++  await page.getByLabel("Your answer").fill("physio clinic");
++  await page.getByRole("button", { name: "Send", exact: true }).click();
++  assert.equal((await save).status(), 200);
++  assert.notEqual((await hit(owner.ctx, `${o}/business-profile`)).body.sector, "hair_beauty");
++  assert.equal(meter.filter(([method, path]) => method === "POST" && /\/live\/(setup-assistant|tts|brain)$/.test(path)).length, 0);
++  for (const path of ["calls", "appointments", "cases"]) {
++    const response = await hit(owner.ctx, `${o}/${path}`);
++    assert.equal(response.status, 200);
++    assert.deepEqual(response.body, []);
++  }
++  console.log("Paired real owner/staff denials, tenant isolation, retained text pages and local guided setup passed.");
++} finally {
++  for (const { ctx, org } of accounts.reverse()) {
++    if (org) assert.equal((await hit(ctx, `/v1/orgs/${org}`, "DELETE")).status, 204);
++    assert.equal((await hit(ctx, "/v1/me", "DELETE")).status, 204);
++  }
++  await browser.close();
++}
+diff --git a/qa/check_text_scope_web.mjs b/qa/check_text_scope_web.mjs
+new file mode 100644
+--- /dev/null
++++ b/qa/check_text_scope_web.mjs
+@@ -0,0 +1,76 @@
++// Only local ports; verify the built Next app and whether the proxy touched its loopback stub.
++import assert from "node:assert/strict";
++import { spawn } from "node:child_process";
++import { createServer } from "node:http";
++import { once } from "node:events";
++import { setTimeout } from "node:timers/promises";
++
++const requests = [];
++const stub = createServer((req, res) => {
++  requests.push([req.method, req.url]);
++  res.writeHead(200, { "content-type": "application/json" });
++  res.end(JSON.stringify({ localStub: true }));
++}).listen(0, "127.0.0.1");
++await once(stub, "listening");
++const slot = createServer().listen(0, "127.0.0.1");
++await once(slot, "listening");
++const url = `http://127.0.0.1:${slot.address().port}`;
++const port = String(slot.address().port);
++await new Promise((resolve) => slot.close(resolve));
++const next = spawn(process.execPath, ["node_modules/next/dist/bin/next", "start", "-H", "127.0.0.1", "-p", port], {
++  env: { PATH: process.env.PATH, HOME: "/tmp", NEXT_TELEMETRY_DISABLED: "1", VOXERA_API_URL: `http://127.0.0.1:${stub.address().port}` },
++});
++const exited = once(next, "exit");
++let stderr = "";
++next.stderr.on("data", (chunk) => { stderr += chunk; });
++const get = (path, init = {}) => fetch(url + path, { redirect: "manual", ...init });
++const id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
++const base = `/api/v1/orgs/${id}`;
++let cases = 0;
++
++try {
++  for (let n = 0; n < 30; n++) {
++    if (await get("/start").then((r) => r.ok).catch(() => false)) break;
++    await setTimeout(150);
++  }
++  for (const path of ["/flow/app/voice", "/flow/app/simulate", "/command/simulator", "/atelier/studio/rehearse"]) {
++    for (const headers of [{}, { RSC: "1", "Next-Router-Prefetch": "1", cookie: "vx_at=synthetic" }]) {
++      for (const qs of ["", "?voice=on&provider=true"]) {
++        const res = await get(path + qs, { headers });
++        assert.equal(res.status, 404, `${path} ${JSON.stringify(headers)}`);
++        assert.equal(res.headers.get("permissions-policy"), "microphone=(), camera=()");
++        assert.doesNotMatch(await res.text(), /use-voice-lab|voice-picker|use-simulator|Start microphone/);
++        cases++;
++      }
++    }
++    assert.equal((await get(`${path}/`)).status, 308);
++    cases++;
++  }
++  for (const [method, path] of [
++    ["POST", `${base}/live/brain`], ["POST", `${base}/l%69ve/tts`],
++    ["POST", `${base}/live/setup-assistant`], ["GET", `${base}/live/greeting`],
++    ["POST", `${base}/voice-sessions`], ["GET", `${base}/voice-sessions`],
++    ["POST", `${base}/appointments`], ["POST", `${base}/cases`],
++    ["POST", `${base}/usage-events`], ["POST", "/api/v1/worker/live/brain"],
++  ]) {
++    const res = await get(path, { method, headers: { "x-voxera-csrf": "1", cookie: "vx_at=synthetic" } });
++    assert.equal(res.status, 404, `${method} ${path}`);
++    cases++;
++  }
++  assert.deepEqual(requests, [], "denied proxy requests must not hit even the stub");
++  const studio = await get("/flow/app/studio");
++  assert.equal(studio.status, 200);
++  assert.equal(studio.headers.get("permissions-policy"), "microphone=(), camera=()");
++  const session = `${base}/agents/${id}/flow/sessions`;
++  const allowed = await get(session, { method: "POST", headers: { "x-voxera-csrf": "1" }, body: "{}" });
++  assert.deepEqual(await allowed.json(), { localStub: true });
++  assert.deepEqual(requests, [["POST", session.replace(/^\/api/, "")]]);
++  console.log(`${cases} built Next page/proxy denials plus Studio route and stub forwarding passed.`);
++} catch (e) {
++  console.error(stderr);
++  throw e;
++} finally {
++  next.kill();
++  await exited;
++  await new Promise((resolve) => stub.close(resolve));
++}
+diff --git a/services/api/app/main.py b/services/api/app/main.py
+--- a/services/api/app/main.py
++++ b/services/api/app/main.py
+@@ -9,11 +9,11 @@
+ from sqlalchemy import text
+ from starlette.concurrency import run_in_threadpool
+ 
+-from . import deploy_env, rc1_preview
++from . import deploy_env, rc1_preview, text_scope
+ from .config import get_settings
+ from .db import SessionLocal
+ from .logging_setup import configure_logging, request_id_var
+-from .routers import agents, auth, billing, business, calls, design, desk, flows, languages, live, orgs, records, voice
++from .routers import agents, auth, billing, business, calls, design, desk, flows, languages, live, orgs, records
+ 
+ log = logging.getLogger("voxera.api")
+ 
+@@ -64,6 +64,8 @@
+             )
+         return await call_next(request)
+ 
++    app.middleware("http")(text_scope.gate)
++
+     @app.middleware("http")
+     async def request_context(request: Request, call_next):
+         rid = request.headers.get("x-request-id", "")[:64] or uuid.uuid4().hex
+@@ -103,7 +105,7 @@
+         try:
+             with SessionLocal() as s:
+                 s.execute(text("SELECT 1"))
+-            return JSONResponse({"status": "ready"})
++            return JSONResponse({"status": "ready", "profile": text_scope.PROFILE})
+         except Exception:
+             log.exception("readiness check failed")
+             return JSONResponse({"status": "unavailable"}, status_code=503)
+@@ -166,16 +168,12 @@
+         agents.router,
+         records.router,
+         billing.router,
+-        voice.router,
+         live.router,
+         desk.router,
+         flows.router,
+         design.router,
+         calls.router,
+-        calls.worker_router,
+         languages.router,
+-        languages.worker_router,
+-        live.worker_router,
+     ):
+         app.include_router(r)
+     return app
+diff --git a/services/api/app/routers/calls.py b/services/api/app/routers/calls.py
+--- a/services/api/app/routers/calls.py
++++ b/services/api/app/routers/calls.py
+@@ -1,6 +1,6 @@
+ """Call records API: start a call, add events, end it, list, read and erase.
+ 
+-Members who may test the agent (``agent_write``) start ``simulated`` and ``web`` calls here.
++Members who may test the agent (``agent_write``) start simulated calls in this build.
+ The voice worker records its calls through ``worker_router`` (/v1/worker/calls) with a scoped
+ worker token: the workspace and the channel come from the token, so a test token can only ever
+ record a simulated call, and a phone call needs a live token for a launch-ready country and the
+@@ -15,7 +15,7 @@
+ from pydantic import BaseModel, ConfigDict, Field
+ from sqlalchemy import select
+ 
+-from .. import audit
++from .. import audit, text_scope
+ from .. import calls as calls_mod
+ from ..deps import DB, OrgContext, client_meta, require
+ from ..models import Call, CallerMessage, CallerMessageKind, CallEvent
+@@ -35,7 +35,7 @@
+ 
+ 
+ class CallStartIn(Strict):
+-    channel: Literal["simulated", "web"] = "simulated"
++    channel: Literal["simulated"] = "simulated"
+     external_ref: Ref | None = None
+     caller_number: str | None = Field(None, max_length=32, pattern=r"^\+?[0-9 ()-]{3,31}$")
+     caller_name: str | None = Field(None, max_length=120)
+@@ -144,8 +144,10 @@
+     request: Request,
+     response: Response,
+ ) -> Call:
+-    """Starts a simulated or web test call. Idempotent on ``external_ref``."""
++    """Starts a simulated test call. Idempotent on ``external_ref``."""
+     call, created = calls_mod.start(db, ctx.org_id, ctx.user.id, **body.model_dump())
++    if call.channel != "simulated":
++        raise HTTPException(404, text_scope.UNAVAILABLE)
+     if created:
+         audit.record(
+             db,
+@@ -168,6 +170,8 @@
+     call_id: uuid.UUID, body: CallEventsIn, ctx: Annotated[OrgContext, Depends(require(Perm.agent_write))], db: DB
+ ) -> list[CallEvent]:
+     try:
++        if calls_mod.get(db, ctx.org_id, call_id, lock=True).channel != "simulated":
++            raise HTTPException(404, text_scope.UNAVAILABLE)
+         rows = calls_mod.append(db, ctx.org_id, call_id, [e.model_dump() for e in body.events])
+     except calls_mod.CallError as e:
+         raise _fail(e) from None
+@@ -184,6 +188,8 @@
+     request: Request,
+ ) -> Call:
+     try:
++        if calls_mod.get(db, ctx.org_id, call_id, lock=True).channel != "simulated":
++            raise HTTPException(404, text_scope.UNAVAILABLE)
+         call = calls_mod.end(db, ctx.org_id, call_id, body.status, body.outcome, body.reason)
+     except calls_mod.CallError as e:
+         raise _fail(e) from None
+@@ -211,7 +217,7 @@
+     limit: int = Query(20, ge=1, le=100),
+ ) -> list[Call]:
+     """Newest first. Page with ``before`` set to the last call's ``started_at``."""
+-    q = select(Call).where(Call.organization_id == ctx.org_id)
++    q = select(Call).where(Call.organization_id == ctx.org_id, Call.channel == "simulated")
+     if status_:
+         q = q.where(Call.status == status_)
+     if channel:
+@@ -227,6 +233,8 @@
+         call = calls_mod.get(db, ctx.org_id, call_id)
+     except calls_mod.CallError as e:
+         raise _fail(e) from None
++    if call.channel != "simulated":
++        raise HTTPException(404, text_scope.UNAVAILABLE)
+     events = db.scalars(select(CallEvent).where(CallEvent.call_id == call.id).order_by(CallEvent.seq))
+     return {**CallOut.model_validate(call).model_dump(), "events": list(events)}
+ 
+@@ -240,6 +248,8 @@
+ ) -> None:
+     """Erases a call and its transcript (e.g. for a caller's erasure request). Owner only."""
+     try:
++        if calls_mod.get(db, ctx.org_id, call_id, lock=True).channel != "simulated":
++            raise HTTPException(404, text_scope.UNAVAILABLE)
+         call = calls_mod.delete(db, ctx.org_id, call_id)
+     except calls_mod.CallError as e:
+         raise _fail(e) from None
+diff --git a/services/api/app/routers/live.py b/services/api/app/routers/live.py
+--- a/services/api/app/routers/live.py
++++ b/services/api/app/routers/live.py
+@@ -27,7 +27,6 @@
+ from ..deps import DB, OrgContext, require
+ from ..live import budget as budget_mod
+ from ..live import providers, setup_agent, toolcheck
+-from ..live.budget import budget
+ from ..live.receptionist import CLOCK_LINE, TOOLS, Turn, load_context, run_tool, system_prompt
+ from ..models import Call, UsageKind
+ from ..permissions import Perm, has_perm
+@@ -81,29 +80,16 @@
+ 
+ 
+ @router.get("/status")
+-def live_status(ctx: Annotated[OrgContext, Depends(require(Perm.read))], db: DB) -> dict:
+-    s = get_settings()
+-
+-    def info(ready: bool, kind: UsageKind, provider: str, model: str) -> dict:
+-        b = budget(db, ctx.org_id, kind)
++def live_status(ctx: Annotated[OrgContext, Depends(require(Perm.read))]) -> dict:
++    # Keep the frontend contract while never consulting provider config or usage.
++    def disabled(unit: str) -> dict:
+         return {
+-            "available": ready and b.org_cap > 0 and b.global_cap > 0,
+-            "configured": ready,
+-            "provider": provider,
+-            "model": model,
+-            "unit": kind.value,
+-            "org_cap": b.org_cap,
+-            "org_reserved": b.org_reserved,
+-            "limit_note": f"Caps count {kind.value.replace('_', ' ')}, not a monetary amount. VOXERA cannot "
+-            "enforce a spending limit in money: set one in the provider's own console.",
+-            "org_used": b.org_used,
+-            "remaining": b.remaining,
++            "available": False, "configured": False, "provider": "disabled", "model": "disabled",
++            "unit": unit, "org_cap": 0, "org_reserved": 0, "org_used": 0, "remaining": 0,
++            "limit_note": "Unavailable in this text-only release",
+         }
+ 
+-    return {
+-        "llm": info(_llm_ready(), UsageKind.llm_tokens, providers.llm_label(), s.model or "not set"),
+-        "tts": info(_tts_ready(), UsageKind.tts_characters, "ElevenLabs", s.elevenlabs_model),
+-    }
++    return {"llm": disabled(UsageKind.llm_tokens.value), "tts": disabled(UsageKind.tts_characters.value)}
+ 
+ 
+ @router.get("/greeting")
+@@ -786,10 +772,9 @@
+ 
+ 
+ @router.get("/setup-assistant/status")
+-def setup_status(ctx: Annotated[OrgContext, Depends(require(Perm.read))], db: DB) -> dict:
+-    """Whether the Claude-powered assistant can run; otherwise the app uses its free guided mode."""
+-    b = budget(db, ctx.org_id, UsageKind.llm_tokens)
+-    return {"ai": _llm_ready() and b.org_cap > 0 and b.global_cap > 0 and b.remaining > 0}
++def setup_status(ctx: Annotated[OrgContext, Depends(require(Perm.read))]) -> dict:
++    """Use the free local guided setup, regardless of configured keys or caps."""
++    return {"ai": False}
+ 
+ 
+ @router.post("/setup-assistant")
+diff --git a/services/api/app/text_scope.py b/services/api/app/text_scope.py
+new file mode 100644
+--- /dev/null
++++ b/services/api/app/text_scope.py
+@@ -0,0 +1,38 @@
++"""Immutable policy for the isolated text-only build. No caller or environment opt-in."""
++
++from collections.abc import Awaitable, Callable
++
++from starlette._utils import get_route_path
++from starlette.requests import Request
++from starlette.responses import JSONResponse, Response
++
++PROFILE = "studio-text-only-v1"
++UNAVAILABLE = "Unavailable in this text-only release"
++READS = {"GET", "HEAD"}
++LIVE_STATUS = {("status",), ("setup-assistant", "status")}
++
++
++def restricted_path(method: str, path: str) -> bool:
++    # ASGI's decoded path is authoritative for route matching. Ignore root_path,
++    # query values and headers; canonicalize extra slashes and case only to deny.
++    parts = tuple(p.casefold() for p in path.split("/") if p)
++    if parts[:2] == ("v1", "worker"):
++        return True
++    if len(parts) < 4 or parts[:2] != ("v1", "orgs"):
++        return False
++    family, rest = parts[3], parts[4:]
++    if family == "live":
++        return not (method in READS and rest in LIVE_STATUS)
++    if family == "voice-sessions":
++        return True
++    if family in {"appointments", "cases", "usage-events", "billing", "integrations"}:
++        return method not in READS
++    return False
++
++
++async def gate(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
++    # Registered above the environment/DB guard so denied paths require no DB or body parsing.
++    candidates = (request.scope["path"], get_route_path(request.scope))
++    if any(restricted_path(request.method, path) for path in candidates):
++        return JSONResponse({"detail": UNAVAILABLE}, status_code=404)
++    return await call_next(request)
