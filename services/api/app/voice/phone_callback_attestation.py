@@ -35,6 +35,7 @@ class CallbackBinding:
     call_ref: str = field(repr=False)
     adapter_id: str = field(repr=False)
     challenge_id: str = field(repr=False)
+    challenge_generation: int
     prompt_attempt_id: str = field(repr=False)
     prompt_version: int
     media_session_id: str = field(repr=False)
@@ -106,6 +107,8 @@ class ValidatedCallbackEvidence:
     organization_id: uuid.UUID
     call_id: uuid.UUID
     call_ref: str = field(repr=False)
+    challenge_id: str = field(repr=False)
+    challenge_generation: int
     expires_at_ms: int
     digest_key_version: int
     proof_hmac: bytes = field(repr=False)
@@ -143,6 +146,7 @@ def _binding_ok(binding: CallbackBinding) -> bool:
         and _opaque(binding.call_ref, pattern=_REF)
         and _integer(binding.prompt_version, low=1)
         and _integer(binding.draft_version, low=1)
+        and _integer(binding.challenge_generation, low=1, high=2**31 - 1)
         and all(
             _opaque(value)
             for value in (
@@ -192,6 +196,7 @@ def _stable_fields(envelope: CallbackEnvelope) -> tuple[bytes | str | int | bool
         b.call_id.bytes,
         b.call_ref,
         b.challenge_id,
+        b.challenge_generation,
         b.prompt_attempt_id,
         b.prompt_version,
         b.media_session_id,
@@ -285,7 +290,9 @@ def verify_callback_attestation(
     replay, it supplies the already recorded receipt key version. This pure
     routine cannot enforce key lifecycle, cross-restart consumption, or
     current-connection state. Check authoritative state and expiry again inside
-    the future callback transaction before allowing a new save. Construct that
+    the future callback transaction before allowing a new save. Match the
+    exact challenge ID and generation locked within that transaction to the
+    validated evidence and its receipt. Construct that
     writer DTO from the same immutable expected payload and transactionally
     authoritative scope used here, never from a fresh caller-built payload.
     """
@@ -331,6 +338,8 @@ def verify_callback_attestation(
         organization_id=expected.binding.organization_id,
         call_id=expected.binding.call_id,
         call_ref=expected.binding.call_ref,
+        challenge_id=expected.binding.challenge_id,
+        challenge_generation=expected.binding.challenge_generation,
         expires_at_ms=envelope.expires_at_ms,
         digest_key_version=receipt_key.version,
         proof_hmac=proof_hmac,

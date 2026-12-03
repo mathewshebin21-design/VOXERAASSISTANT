@@ -21,6 +21,7 @@ def sample():
         call_ref="room-fictional",
         adapter_id="fictional-adapter",
         challenge_id="challenge-123",
+        challenge_generation=1,
         prompt_attempt_id="prompt-123",
         prompt_version=7,
         media_session_id="media-123",
@@ -80,6 +81,8 @@ def test_verifies_fictional_evidence_without_returning_payload_and_uses_separate
     proof = _verify(expected, first)
     assert proof.organization_id == expected.binding.organization_id
     assert proof.call_id == expected.binding.call_id
+    assert proof.challenge_id == expected.binding.challenge_id
+    assert proof.challenge_generation == 1
     assert proof.digest_key_version == RECEIPT.version
     assert len(proof.proof_hmac) == 32 and proof.proof_hmac != first.signature
     assert "Fictional" not in repr(expected)
@@ -110,6 +113,7 @@ def test_legitimate_resigning_preserves_receipt_identity_but_not_signature(sampl
         ("call_ref", "room-elsewhere"),
         ("adapter_id", "adapter-elsewhere"),
         ("challenge_id", "challenge-replaced"),
+        ("challenge_generation", 2),
         ("prompt_attempt_id", "different-prompt"),
         ("prompt_version", 6),
         ("media_session_id", "changed-session"),
@@ -169,6 +173,23 @@ def test_fresh_wall_signature_does_not_make_stale_challenge_media_fresh(sample, 
     stale_media = _sign(replace(refreshed, **observation))
     with pytest.raises(callback.AttestationRejected):
         _verify(expected, stale_media)
+
+
+def test_returning_to_an_old_challenge_identity_never_replays_old_generation(sample):
+    expected, original = sample
+    old_a = _sign(original)
+    old_digest = _verify(expected, old_a).proof_hmac
+    mid_binding = replace(expected.binding, challenge_id="middle-b", challenge_generation=2)
+    assert _verify(replace(expected, binding=mid_binding), _sign(replace(original, binding=mid_binding))).proof_hmac
+    next_a_binding = replace(expected.binding, challenge_generation=3)
+    current = replace(expected, binding=next_a_binding)
+    with pytest.raises(callback.AttestationRejected):
+        _verify(current, old_a)
+    # A fresh wall signature cannot save evidence from the old generation.
+    with pytest.raises(callback.AttestationRejected):
+        _verify(current, _sign(replace(original, issued_at_ms=NOW, expires_at_ms=NOW + 12_000)))
+    new_result = _verify(current, _sign(replace(original, binding=next_a_binding)))
+    assert new_result.challenge_generation == 3 and new_result.proof_hmac != old_digest
 
 
 @pytest.mark.parametrize(
