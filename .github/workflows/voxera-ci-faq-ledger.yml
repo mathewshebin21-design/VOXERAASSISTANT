@@ -29,6 +29,17 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Install the existing frozen test dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture_home="$(mktemp -d "$RUNNER_TEMP/voxera-faq-home.XXXXXX")"
+          env -i PATH="$PATH" HOME="$fixture_home" python3 -m venv "$RUNNER_TEMP/voxera-faq-uv"
+          env -i PATH="$PATH" HOME="$fixture_home" PIP_CONFIG_FILE=/dev/null \
+            "$RUNNER_TEMP/voxera-faq-uv/bin/python" -m pip --isolated install \
+            --disable-pip-version-check --no-deps --only-binary=:all: 'uv==0.11.32'
+          (cd services/api; env -i PATH="$PATH" HOME="$fixture_home" UV_NO_CONFIG=1 \
+            "$RUNNER_TEMP/voxera-faq-uv/bin/uv" sync --frozen --python 3.12)
       - name: Prove isolation and verify the dormant fixture
         shell: bash
         env:
@@ -64,3 +75,6 @@ jobs:
           SQL
           client -d voxera_faq_ledger_fixture -f qa/faq-ledger/verify.sql
           source qa/faq-ledger/race.sh
+          env -i PATH="$PATH" PYTHONPATH="$PWD/services/api" PGPASSWORD=postgres-ci-only \
+            SIDECAR_PORT="$SIDECAR_PORT" EXPECTED_MAJOR="$EXPECTED_MAJOR" \
+            services/api/.venv/bin/python -B qa/faq-ledger/compose.py
