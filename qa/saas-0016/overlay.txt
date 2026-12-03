@@ -1,5 +1,9 @@
 34d5566c0e3a773006292cc49e10572cb6dfb35e deps-overlay apps/previews/package-lock.json
 9890e45c05254a010514e30c04620c7a64fcdfd0 deps-overlay apps/previews/package.json
+ed6638f2d7274c349da6f4e23b61bd2391d66cf3 qa-overlay apps/previews/scripts/e2e.mjs
+961f88f61b1d5e420d9e9d60bc0dccbb6bdd9ac2 qa-overlay apps/previews/src/lib/voice/brains.ts
+503afc63e3c5b8ee6c51970fa7889a66de94242c qa-overlay apps/previews/src/lib/voice/engine.test.ts
+a1d8361aeba06b4da673abb3abb60b18cb4b2643 qa-overlay apps/previews/src/lib/voice/engine.ts
 14ea63e1950d603325984ffd5042e3522e07afa5 qa-overlay services/api/scripts/tests/test_verify_release_target.py
 6303716495e30b44e9450dae4c6b7407ebf9086a qa-overlay services/api/scripts/verify_release.py
 bf17debf5369553c46faeec712624db36f50e242 qa-overlay services/api/tests/test_billing_tenant_currency_acceptance.py
