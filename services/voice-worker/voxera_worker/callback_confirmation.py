@@ -11,10 +11,10 @@ adapter must order and handle hangup or replacement before any side effect.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from enum import Enum
+from enum import StrEnum
 
 
-class Decision(str, Enum):
+class Decision(StrEnum):
     CONFIRM = "confirm_digit_observed"
     DECLINE = "decline_digit_observed"
 
