@@ -62,7 +62,9 @@ def bound_review(db, *, org, user, sid, grant):
     # implemented in the real schema; these constant values test shape only.
     if row is None or row.membership_id != grant.membership or row.role is not Role.admin:
         return None
-    binding = grants.ReviewerBinding(org, user, row.membership_id, 1, grant.grant_id, grant.generation, row.session_id, 1)
+    binding = grants.ReviewerBinding(
+        org, user, row.membership_id, 1, grant.grant_id, grant.generation, row.session_id, 1
+    )
     return grants.CurrentReviewer(binding, True, True, True, True)
 
 
