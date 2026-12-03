@@ -42,3 +42,5 @@ jobs:
           tests/test_billing_tenant_currency_acceptance.py
           tests/test_phone_callback_receipt_schema.py
           scripts/tests/test_phone_faq.py
+          scripts/tests/test_phone_faq_publication.py
+          tests/test_phone_callback_storage.py
