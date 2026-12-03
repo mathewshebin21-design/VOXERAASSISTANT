@@ -164,7 +164,11 @@ if (!ONLY || ONLY === "flow") {
   await v("brain failure is recovered with the recovery line", async () => {
     await page.getByLabel("Brain fault").selectOption("error");
     await say("Do you do balayage?");
-    await page.waitForFunction(() => /having a problem on my side/.test(document.body.innerText), null, { timeout: 15000 });
+    await page.waitForFunction(
+      () => /can't confirm the outcome/i.test(document.body.innerText) && /check its status before trying again/i.test(document.body.innerText),
+      null,
+      { timeout: 15000 },
+    );
     await page.getByLabel("Brain fault").selectOption("ok");
     await waitPhase("Listening", 30000);
     return /brain failed/.test(await page.getByTestId("turn-table").innerText());

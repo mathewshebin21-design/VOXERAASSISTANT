@@ -64,3 +64,34 @@ def test_billing_postflight_rejects_catalog_drift(owner_engine, ddl, failure):
         conn.execute(text(ddl))
         assert failure in {name for name, ok, _ in billing_checks(conn, "0016", True) if not ok}
         transaction.rollback()
+
+
+def test_billing_postflight_rejects_unvalidated_tenant_fk(owner_engine):
+    with owner_engine.connect() as conn, conn.begin() as transaction:
+        name = conn.scalar(
+            text(
+                "SELECT conname FROM pg_constraint WHERE "
+                "conrelid = 'public.billing_quota_reservations'::regclass AND contype = 'f'"
+            )
+        )
+        quoted = conn.dialect.identifier_preparer.quote_identifier(name)
+        conn.exec_driver_sql(
+            f"ALTER TABLE public.billing_quota_reservations DROP CONSTRAINT {quoted}, "  # noqa: S608
+            f"ADD CONSTRAINT {quoted} FOREIGN KEY (organization_id, period_key) "
+            "REFERENCES public.billing_quota_periods (organization_id, period_key) ON DELETE CASCADE NOT VALID"
+        )
+        checks = billing_checks(conn, "0016", True)
+        assert ("billing_quota_reservations: composite tenant foreign key", False, "") in checks
+        transaction.rollback()
+
+
+def test_billing_postflight_rejects_unenforced_quota_check_on_pg18(owner_engine):
+    with owner_engine.connect() as conn, conn.begin() as transaction:
+        if conn.dialect.server_version_info < (18,):
+            pytest.skip("NOT ENFORCED constraints require PostgreSQL 18")
+        conn.exec_driver_sql(
+            "ALTER TABLE public.billing_quota_periods ALTER CONSTRAINT ck_billing_quota_within_limit NOT ENFORCED"
+        )
+        checks = billing_checks(conn, "0016", True)
+        assert ("billing_quota_periods: validated check expression 2", False, "") in checks
+        transaction.rollback()

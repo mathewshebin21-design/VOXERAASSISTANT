@@ -171,8 +171,9 @@ def billing_checks(c, rev: str | None, role_exists: bool) -> list[tuple[str, boo
             actual = (
                 c.execute(
                     text(
-                        "SELECT pg_get_expr(conbin, conrelid, true) FROM pg_constraint "
-                        "WHERE conrelid = to_regclass(:qualified) AND contype = 'c' AND convalidated"
+                        "SELECT pg_get_expr(conbin, conrelid, true) FROM pg_constraint AS constraint_row "
+                        "WHERE conrelid = to_regclass(:qualified) AND contype = 'c' AND convalidated "
+                        "AND coalesce((to_jsonb(constraint_row)->>'conenforced')::boolean, true)"
                     ),
                     args,
                 )
@@ -187,8 +188,19 @@ def billing_checks(c, rev: str | None, role_exists: bool) -> list[tuple[str, boo
             out.append((f"{table}: composite primary key", keys == ["organization_id", "period_key"], ""))
         if table == "billing_quota_reservations":
             key = ["organization_id", "period_key"]
+            enforced = set(
+                c.execute(
+                    text(
+                        "SELECT conname FROM pg_constraint AS constraint_row "
+                        "WHERE conrelid = to_regclass(:qualified) AND contype = 'f' AND convalidated "
+                        "AND coalesce((to_jsonb(constraint_row)->>'conenforced')::boolean, true)"
+                    ),
+                    args,
+                ).scalars()
+            )
             ok = any(
-                fk["constrained_columns"] == key
+                fk["name"] in enforced
+                and fk["constrained_columns"] == key
                 and fk["referred_table"] == "billing_quota_periods"
                 and fk["referred_columns"] == key
                 and fk["referred_schema"] in (None, "public")

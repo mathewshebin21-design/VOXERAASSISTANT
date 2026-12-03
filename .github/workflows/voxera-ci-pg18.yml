@@ -1,0 +1,42 @@
+name: VOXERA PG18 compatibility (CI only)
+on:
+  push:
+    branches: [codex/voxera-ci-only-db-20261203]
+    paths:
+      - services/api/**
+      - .github/workflows/voxera-ci-pg18.yml
+permissions:
+  contents: read
+jobs:
+  verifier:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: services/api
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: postgres-ci-only
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      PGPASSWORD: postgres-ci-only
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.32"
+      - name: Bootstrap the disposable database
+        run: psql -h localhost -U postgres -f deploy/init-roles.sql
+      - run: uv sync --frozen
+      - name: Verify release and billing constraints
+        run: >-
+          uv run pytest -q
+          scripts/tests/test_verify_release_target.py
+          tests/test_verify_release.py
+          tests/test_release_billing_postflight.py
+          tests/test_billing_tenant_currency_acceptance.py
