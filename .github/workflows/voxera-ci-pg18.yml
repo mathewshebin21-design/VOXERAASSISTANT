@@ -48,3 +48,4 @@ jobs:
           tests/test_phone_callback_challenge_schema.py
           tests/test_phone_callback_transaction.py
           tests/test_phone_callback_staff_desk.py
+          tests/test_phone_pilot_synthetic_path.py
