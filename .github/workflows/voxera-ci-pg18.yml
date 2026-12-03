@@ -43,6 +43,7 @@ jobs:
           tests/test_phone_callback_receipt_schema.py
           scripts/tests/test_phone_faq.py
           scripts/tests/test_phone_faq_publication.py
+          scripts/tests/test_phone_faq_review.py
           tests/test_phone_callback_storage.py
           scripts/tests/test_phone_callback_attestation.py
           tests/test_phone_callback_challenge_schema.py
