@@ -1151,7 +1151,7 @@ diff --git a/qa/check_text_scope_paired.mjs b/qa/check_text_scope_paired.mjs
 new file mode 100644
 --- /dev/null
 +++ b/qa/check_text_scope_paired.mjs
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,101 @@
 +// Real synthetic members at both loopback origins. Run only on disposable 0016.
 +import assert from "node:assert/strict";
 +import { createRequire } from "node:module";
@@ -1178,12 +1178,13 @@ new file mode 100644
 +async function signup(label) {
 +  const ctx = await browser.newContext();
 +  const email = `text-gate-${label}-${stamp}@e2e.example`;
++  const organizationName = `Text Gate ${label} ${stamp}`;
 +  const res = await ctx.request.post(web + "/api/session/signup", {
 +    headers: { "x-voxera-csrf": "1" },
-+    data: { email, password, full_name: `Synthetic ${label}`, organization_name: `Text Gate ${label} ${stamp}` },
++    data: { email, password, full_name: `Synthetic ${label}`, organization_name: organizationName },
 +  });
 +  assert.equal(res.status(), 201);
-+  const account = { ctx, email };
++  const account = { ctx, email, organizationName };
 +  accounts.push(account);
 +  const own = await hit(ctx, "/v1/me/organizations");
 +  assert.equal(own.status, 200);
@@ -1246,9 +1247,9 @@ new file mode 100644
 +  }
 +  console.log("Paired real owner/staff denials, tenant isolation, retained text pages and local guided setup passed.");
 +} finally {
-+  for (const { ctx, org } of accounts.reverse()) {
-+    if (org) assert.equal((await hit(ctx, `/v1/orgs/${org}`, "DELETE")).status, 204);
-+    assert.equal((await hit(ctx, "/v1/me", "DELETE")).status, 204);
++  for (const { ctx, org, organizationName } of accounts.reverse()) {
++    if (org) assert.equal((await hit(ctx, `/v1/orgs/${org}`, "DELETE", { confirm_name: organizationName })).status, 204);
++    assert.equal((await hit(ctx, "/v1/me", "DELETE", { password })).status, 204);
 +  }
 +  await browser.close();
 +}

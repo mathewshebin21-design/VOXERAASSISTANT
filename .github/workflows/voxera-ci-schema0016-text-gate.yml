@@ -78,8 +78,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          echo "90b54d7eafc05540d579fb65a6354c16c2d1360e8106ad14de49a869f53a1f61  ci-source/qa/text-gate-0016/restricted-cut.patch" | sha256sum -c -
-          echo "3f54701bae85765c15084e07083e73f128cbc0712a9a93ed30a62684fa24b553  ci-source/qa/text-gate-0016/paths.sha256" | sha256sum -c -
+          echo "81a5da46aae7f20ebb41ccc20994cdc842a08de3b02ca7fad92f1f101aac8b5f  ci-source/qa/text-gate-0016/restricted-cut.patch" | sha256sum -c -
+          echo "ebd93f25cf8f4a76c3b63cc7c15f6aaaeb545959e2a5d73c5ce7893693971bad  ci-source/qa/text-gate-0016/paths.sha256" | sha256sum -c -
           echo "26f9a1faca7b0248baa4f782ad130c653a96172c46f14d383ba730c7c58b6107  ci-source/qa/text-gate-0016/rehearse.sh" | sha256sum -c -
           echo "ee706e438aa86fc98db63db903021561a7dbde39ecfd2f3462a9d7ae2df60ac0  ci-source/qa/text-gate-0016/loopback-text-only.cjs" | sha256sum -c -
           inputs="$PWD/ci-source/qa/text-gate-0016"
