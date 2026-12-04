@@ -1,0 +1,96 @@
+name: VOXERA isolated current FAQ reader
+on:
+  push:
+    branches: [codex/voxera-ci-only-db-20261203]
+    paths:
+      - .github/workflows/voxera-ci-faq-current-reader.yml
+      - qa/faq-current-reader/**
+permissions:
+  contents: read
+jobs:
+  ledger:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/codex/voxera-ci-only-db-20261203'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [16, 18]
+    services:
+      fixture:
+        image: postgres:${{ matrix.pg }}
+        env:
+          POSTGRES_PASSWORD: postgres-ci-only
+        ports: ['5432/tcp']
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Install the existing frozen test dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture_home="$(mktemp -d "$RUNNER_TEMP/voxera-faq-home.XXXXXX")"
+          env -i PATH="$PATH" HOME="$fixture_home" python3 -m venv "$RUNNER_TEMP/voxera-faq-uv"
+          env -i PATH="$PATH" HOME="$fixture_home" PIP_CONFIG_FILE=/dev/null \
+            "$RUNNER_TEMP/voxera-faq-uv/bin/python" -m pip --isolated install \
+            --disable-pip-version-check --no-deps --only-binary=:all: 'uv==0.11.32'
+          (cd services/api; env -i PATH="$PATH" HOME="$fixture_home" UV_NO_CONFIG=1 \
+            "$RUNNER_TEMP/voxera-faq-uv/bin/uv" sync --frozen --python 3.12)
+      - name: Prove isolation and verify exact current projection
+        shell: bash
+        env:
+          SIDECAR_PORT: ${{ job.services.fixture.ports[5432] }}
+          EXPECTED_MAJOR: ${{ matrix.pg }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          for path in ("services/api/vercel.json", "apps/previews/vercel.json"):
+              settings = json.loads(Path(path).read_text())
+              assert settings["git"]["deploymentEnabled"]["codex/voxera-ci-only-db-20261203"] is False
+          PY
+          [[ "$SIDECAR_PORT" =~ ^[0-9]{1,5}$ ]]
+          command -v psql
+          exec_client() {
+            exec env -i PATH="$PATH" PGPASSWORD=postgres-ci-only PGCONNECT_TIMEOUT=4 \
+              stdbuf -oL -eL psql -X --no-password -v ON_ERROR_STOP=1 -h 127.0.0.1 -p "$SIDECAR_PORT" -U postgres "$@"
+          }
+          client() (exec_client "$@")
+          expected="postgres|postgres|postgres|$EXPECTED_MAJOR|true"
+          actual="$(client -d postgres -XAt -c "
+              select current_database(), session_user, current_user,
+                     current_setting('server_version_num')::int / 10000,
+                     (select count(*) = 0 from pg_roles where
+                         rolname in ('faq_fixture_owner','voxera_app','faq_reader_one','faq_reader_two'))::text")"
+          test "$actual" = "$expected"
+          client -d postgres <<'SQL'
+          CREATE ROLE faq_fixture_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
+          CREATE ROLE voxera_app NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
+          CREATE DATABASE voxera_faq_reader_fixture OWNER faq_fixture_owner TEMPLATE template0;
+          SQL
+          test "$(git hash-object services/api/app/voice/phone_faq.py)" = a05676f2a852121269de91eee63dad672e3a9fda
+          test "$(git hash-object services/api/app/voice/phone_faq_publication.py)" = 0708421236f2859cb5297b9e2ccbf61ea535710c
+          test "$(git hash-object qa/faq-ledger/ledger.sql)" = 338831b117c2ac1bed8c26fdc53331b0a5472aac
+          git diff --exit-code 9db1acb6cb153eb06cf978aa2a73faf8693f0e71 HEAD -- services apps qa/faq-ledger
+          client -d postgres <<'SQL'
+          CREATE ROLE faq_reader_one LOGIN PASSWORD 'reader-one-fixture-only' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
+          CREATE ROLE faq_reader_two LOGIN PASSWORD 'reader-two-fixture-only' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
+          SQL
+          echo "3d551966519f4577dd4e2b839cd8b563723fe62fa85c41eb84e429f311ac0de5  qa/faq-current-reader/current_reader.py" | sha256sum -c -
+          echo "1c312a4d472b3e0541ee5ea20fcdeac792b004e158d0ce9d5891c3f5dc5491e7  qa/faq-current-reader/test_current_reader.py" | sha256sum -c -
+          echo "70521dcc7b515409032ff3e333270a2596ddf575613c532cca128e0e013f24db  qa/faq-current-reader/verify_pg.py" | sha256sum -c -
+          env -i PATH="$PATH" PYTHONPATH="$PWD/services/api:$PWD/qa/faq-current-reader" \
+            PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONDONTWRITEBYTECODE=1 \
+            services/api/.venv/bin/python -m pytest --noconftest -c /dev/null -p no:cacheprovider \
+            -q qa/faq-current-reader/test_current_reader.py
+          env -i PATH="$PATH" PYTHONPATH="$PWD/services/api" \
+            FIXTURE_SCOPE=disposable-faq-current-reader SIDECAR_PORT="$SIDECAR_PORT" EXPECTED_MAJOR="$EXPECTED_MAJOR" \
+            services/api/.venv/bin/python -B qa/faq-current-reader/verify_pg.py
+          client -d postgres -c 'DROP DATABASE voxera_faq_reader_fixture WITH (FORCE)'
+          test "$(client -d postgres -Atc "select count(*) from pg_database where datname='voxera_faq_reader_fixture'")" = 0
