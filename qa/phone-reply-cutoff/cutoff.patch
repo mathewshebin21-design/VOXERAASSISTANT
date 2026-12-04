@@ -1,0 +1,131 @@
+--- a/services/api/app/routers/live.py
++++ b/services/api/app/routers/live.py
+@@ -230,7 +230,22 @@
+             status.HTTP_403_FORBIDDEN,
+             "Language-model inference is not approved for this workspace",
+         ) from None
+-    return _brain(body, worker.org_id, None, db, can_transfer=worker.channel != "phone")
++    if worker.channel == "phone":
++        # No verified current publication is wired to this runtime yet. Keep
++        # unreviewed business facts and arbitrary model wording out of phone
++        # speech without changing the existing call, notice or policy gates.
++        if body.messages[-1].role != "user":
++            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "The last message must be the caller's")
++        if body.language is not None and body.language not in LANGUAGES:
++            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Unknown language")
++        fixed_events = (
++            _sse({"type": "text", "text": "I’m unable to help with that on this call."}),
++            _sse({"type": "done", "llm_tokens": 0, "metrics": {}}),
++        )
++        return StreamingResponse(
++            iter(fixed_events), media_type="text/event-stream", headers={"cache-control": "no-store"}
++        )
++    return _brain(body, worker.org_id, None, db)
+ 
+ 
+ def _brain(
+--- a/services/api/tests/test_worker_auth.py
++++ b/services/api/tests/test_worker_auth.py
+@@ -1,6 +1,5 @@
+ """Scoped voice-worker credentials and the worker brain endpoint (ADR-0005 §3)."""
+ 
+-import json
+ import uuid
+ from datetime import UTC, datetime, timedelta
+ 
+@@ -229,7 +228,7 @@
+     assert "transfer_to_staff" in member_prompt
+ 
+ 
+-def test_phone_worker_never_offers_or_executes_a_phantom_carrier_transfer(
++def test_phone_worker_uses_truthful_fixed_reply_without_provider_or_budget(
+     worker,
+     live,  # noqa: F811
+     make_account,
+@@ -266,42 +265,14 @@
+         )
+         assert r.status_code == 200
+ 
+-    # Exercise the SECOND server-side guard even if the schema validator were
+-    # accidentally loosened. The phone transfer must still never be executed.
+-    from app.live import toolcheck
+-
+-    original_check = toolcheck.validate_call
+-
+-    def relaxed_for_test(by_name, name, args):
+-        if name == "transfer_to_staff":
+-            return args
+-        return original_check(by_name, name, args)
+-
+-    monkeypatch.setattr(toolcheck, "validate_call", relaxed_for_test)
+-    # The fake provider maliciously returns a tool that was NOT offered.
+-    # The deeper routing guard refuses it without writing a case or handoff.
+-    live["llm"] = [
+-        (
+-            200,
+-            message(
+-                [
+-                    (
+-                        "tool",
+-                        {
+-                            "id": "toolu_phantom",
+-                            "name": "transfer_to_staff",
+-                            "json": '{"reason":"staff","summary":"urgent","caller_name":"Sam",'
+-                            '"caller_phone":"07700900123","urgent":false}',
+-                        },
+-                    )
+-                ],
+-                "tool_use",
+-                30,
+-                6,
+-            ),
+-        ),
+-        (200, message([("text", {"parts": ["I can save a message for the team."]})], "end_turn", 30, 8)),
+-    ]
++    from app.routers import live as live_router
++
++    def unavailable(*_args, **_kwargs):
++        pytest.fail("Phone fallback reached generic context, model, tool runner, or reservation")
++
++    for symbol in ("load_context", "_llm_stream", "run_tool", "_llm_ready"):
++        monkeypatch.setattr(live_router, symbol, unavailable)
++    monkeypatch.setattr(live_router.budget_mod, "reserve", unavailable)
+     r = a.client.post(
+         "/v1/worker/live/brain",
+         json={
+@@ -313,15 +284,14 @@
+     )
+     assert r.status_code == 200
+     es = events(r)
+-    assert any(e.get("type") == "tool" and e.get("ok") is False for e in es)
+-    assert not any(e.get("type") == "handoff" for e in es)
+-    assert es[-1]["type"] == "done"
+-    first = json.loads(live["llm_requests"][0].content)
+-    assert "transfer_to_staff" not in {t["name"] for t in first["tools"]}
+-    assert "take_message" in {t["name"] for t in first["tools"]}
+-    assert "Telephone transfers are not connected" in str(first["system"])
++    assert es == [
++        {"type": "text", "text": "I’m unable to help with that on this call."},
++        {"type": "done", "llm_tokens": 0, "metrics": {}},
++    ]
++    assert live["llm_requests"] == []
+     with owner_engine.connect() as conn:
+-        assert conn.execute(text("SELECT count(*) FROM caller_messages")).scalar_one() == 0
++        for sql in ("SELECT count(*) FROM caller_messages", "SELECT count(*) FROM appointments"):
++            assert conn.execute(text(sql)).scalar_one() == 0
+ 
+ 
+ def test_phone_model_spend_refuses_missing_or_partial_notice_playout(
+@@ -371,10 +341,10 @@
+         ).status_code
+         == 200
+     )
+-    live["llm"] = [(200, message([("text", {"parts": ["I can help."]})], "end_turn", 8, 3))]
+     done = a.client.post("/v1/worker/live/brain", json=request, headers=h)
+     assert done.status_code == 200 and events(done)[-1]["type"] == "done"
+-    assert len(live["llm_requests"]) == 1
++    assert events(done)[-1]["llm_tokens"] == 0
++    assert live["llm_requests"] == []
+ 
+ 
+ def test_signed_ref_must_be_well_formed_even_for_valid_hmac(worker):
