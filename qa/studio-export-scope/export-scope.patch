@@ -1,0 +1,22 @@
+--- a/apps/previews/src/app/flow/app/workspace/page.tsx
++++ b/apps/previews/src/app/flow/app/workspace/page.tsx
+@@ -221,7 +221,7 @@
+       <Glass>
+         <GHead title="Export" />
+         <div className="space-y-3 p-4 text-sm text-flw-mute">
+-          <p>Download everything stored for this workspace (profile, hours, services, settings, agents, members, usage and the audit log) as JSON. Owner only; the export itself is audited.</p>
++          <p>Download workspace records such as settings, members, services and the audit log as JSON. Studio drafts, published flow versions, simulation sessions and test scenarios are not included. Only workspace owners can export. Successful exports are logged.</p>
+           <div className="flex flex-wrap gap-2">
+             <FBtn disabled={!isOwner || s.busy} onClick={() => s.run(async () => download(`voxera-workspace-${active.organization.id}.json`, await api(`${base}/export`)), "Workspace export downloaded")}><Download size={14} /> Export workspace</FBtn>
+             <FBtn disabled={s.busy} onClick={() => s.run(async () => download("voxera-my-data.json", await api("/me/export")), "Personal data downloaded")}><Download size={14} /> Export my personal data</FBtn>
+--- a/services/api/app/routers/orgs.py
++++ b/services/api/app/routers/orgs.py
+@@ -201,7 +201,7 @@
+ 
+ @router.get("/orgs/{org_id}/export")
+ def export_org(ctx: Annotated[OrgContext, Depends(require(Perm.data_export))], db: DB, request: Request) -> dict:
+-    """Machine-readable export of everything stored for the workspace."""
++    """Export the listed workspace records as JSON; Studio data is not included."""
+     oid = ctx.org_id
+ 
+     def rows(model: type, *order) -> list[dict]:
