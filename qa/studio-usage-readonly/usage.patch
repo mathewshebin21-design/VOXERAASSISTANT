@@ -1,0 +1,214 @@
+--- a/apps/previews/src/app/flow/app/usage/page.tsx
++++ b/apps/previews/src/app/flow/app/usage/page.tsx
+@@ -1,63 +1,88 @@
+ "use client";
+ 
+-import { useMemo } from "react";
+-import { Area, AreaChart, CartesianGrid, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+-import { LiveUsage } from "@/components/flow/live-usage";
++import { useEffect, useState } from "react";
+ import { Chip, Glass, GHead, Heading } from "@/components/flow/ui";
+-import { CALLS } from "@/lib/demo-data";
+-import { computeMetrics, dailySeries } from "@/lib/metrics";
+-import { COST_ASSUMPTIONS, GBP_PER_MIN, PLANS, USD_TO_GBP } from "@/lib/pricing";
+-import { DEMO_TODAY, dayNum, gbp } from "@/lib/time";
++import { useDataMode } from "@/lib/live/data-mode";
++import { METERS, readWorkspaceUsage, type WorkspaceUsage } from "@/lib/live/workspace-usage";
+ 
+-export default function Usage() {
+-  const plan = PLANS[1];
+-  const m = useMemo(() => computeMetrics(CALLS.filter((c) => c.date >= "2026-10-01" && c.date <= DEMO_TODAY)), []);
+-  const series = useMemo(() => { let cum = 0; return dailySeries(CALLS, "2026-10-01", DEMO_TODAY).map((d) => ({ day: dayNum(d.date), cum: +(cum += d.minutes).toFixed(0), cost: d.costGBP })); }, []);
+-  const share = COST_ASSUMPTIONS.map((c) => ({ ...c, pct: c.usdPerMin / COST_ASSUMPTIONS.reduce((s, x) => s + x.usdPerMin, 0) }));
++type Load = { kind: "loading" | "unavailable" | "denied" } | { kind: "ready"; data: WorkspaceUsage };
++
++function WorkspaceMeters({ orgId, name, month }: { orgId: string; name: string; month: string }) {
++  const [state, setState] = useState<Load>({ kind: "loading" });
++  useEffect(() => {
++    const controller = new AbortController();
++    let current = true;
++    const timer = window.setTimeout(() => controller.abort(), 10_000);
++    const load = async (): Promise<Load> => {
++      try {
++        const response = await fetch(`/api/v1/orgs/${encodeURIComponent(orgId)}/usage/summary?month=${encodeURIComponent(month)}`, {
++          method: "GET", cache: "no-store", redirect: "error", signal: controller.signal,
++        });
++        if (response.status === 401 || response.status === 403) return { kind: "denied" };
++        if (!response.ok) return { kind: "unavailable" };
++        const data = readWorkspaceUsage(await response.json(), month);
++        return data ? { kind: "ready", data } : { kind: "unavailable" };
++      } catch {
++        return { kind: "unavailable" };
++      }
++    };
++    void load().then((next) => {
++      window.clearTimeout(timer);
++      if (current) setState(next);
++    });
++    return () => {
++      current = false;
++      window.clearTimeout(timer);
++      controller.abort();
++    };
++  }, [orgId, month]);
+   return (
+-    <>
+-      <Heading kicker="Usage" title="Minutes, cost and plan"><Chip tone="amber">estimates · nothing billed</Chip></Heading>
+-      <LiveUsage />
+-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+-        {[["Minutes · Oct", m.totalMinutes.toFixed(0), `of ${plan.includedMinutes} on ${plan.name}`], ["Calls answered", m.answered, `${m.missed} missed`], ["Est. provider cost", gbp(m.totalCostGBP), `${gbp(GBP_PER_MIN, 3)}/min`], ["Est. cost / booking", gbp(m.costPerBookingGBP), `${m.booked} bookings`]].map(([k, v, s]) => (
+-          <Glass key={String(k)} className="p-4"><div className="text-xs text-flw-mute">{k}</div><div className="mt-1 font-display text-3xl font-semibold">{v}</div><div className="text-xs text-flw-mute">{s}</div></Glass>
+-        ))}
+-      </div>
+-      <div className="mt-4 grid grid-cols-1 gap-4 xl:grid-cols-[1.3fr_1fr]">
+-        <Glass>
+-          <GHead title="Cumulative minutes vs allowance" />
+-          <div className="h-72 p-4"><ResponsiveContainer>
+-            <AreaChart data={series} margin={{ left: -12, right: 8, top: 8 }}>
+-              <defs><linearGradient id="fu" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stopColor="rgb(167 139 250)" stopOpacity={0.6} /><stop offset="1" stopColor="rgb(103 232 249)" stopOpacity={0.05} /></linearGradient></defs>
+-              <CartesianGrid stroke="rgb(44 40 70)" vertical={false} />
+-              <XAxis dataKey="day" stroke="rgb(150 146 180)" fontSize={11} tickLine={false} axisLine={false} />
+-              <YAxis stroke="rgb(150 146 180)" fontSize={11} tickLine={false} axisLine={false} />
+-              <Tooltip contentStyle={{ background: "rgb(22 20 38)", border: "1px solid rgb(44 40 70)", borderRadius: 12, fontSize: 12 }} />
+-              <ReferenceLine y={plan.includedMinutes} stroke="rgb(252 211 77)" strokeDasharray="4 4" />
+-              <Area dataKey="cum" name="Minutes" stroke="rgb(167 139 250)" strokeWidth={2} fill="url(#fu)" type="monotone" />
+-            </AreaChart>
+-          </ResponsiveContainer></div>
+-        </Glass>
+-        <Glass>
+-          <GHead title="Per-minute cost stack (assumptions)" />
+-          <div className="space-y-3 p-4">
+-            <div className="flex h-3 overflow-hidden rounded-full">{share.map((c, i) => <div key={c.component} style={{ width: `${c.pct * 100}%`, background: ["rgb(167 139 250)", "rgb(103 232 249)", "rgb(244 114 182)", "rgb(190 242 100)", "rgb(252 211 77)"][i] }} />)}</div>
+-            {share.map((c, i) => <div key={c.component} className="flex items-center gap-2 text-sm"><span className="h-2 w-2 rounded-full" style={{ background: ["rgb(167 139 250)", "rgb(103 232 249)", "rgb(244 114 182)", "rgb(190 242 100)", "rgb(252 211 77)"][i] }} /><span className="flex-1">{c.component}</span><span className="font-mono text-xs text-flw-mute">${c.usdPerMin.toFixed(4)}</span></div>)}
+-            <p className="text-xs text-flw-mute">≈ {gbp(GBP_PER_MIN, 4)}/min at {USD_TO_GBP} GBP/USD, from public list prices. Replaced by metered costs in Phase 10.</p>
+-          </div>
+-        </Glass>
++    <Glass>
++      <GHead title={`${name} · ${month} (UTC)`} />
++      <div className="space-y-3 p-4 text-sm text-flw-mute" aria-live="polite">
++        {state.kind === "loading" && <p>Loading usage for this workspace…</p>}
++        {state.kind === "denied" && <p>Access to usage for this workspace was denied.</p>}
++        {state.kind === "unavailable" && <p>Usage could not be loaded. No totals are shown.</p>}
++        {state.kind === "ready" && (state.data.eventCount === 0
++          ? <p>No usage events were recorded for this month.</p>
++          : <UsageTotals data={state.data} />)}
+       </div>
+-      <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-3">
+-        {PLANS.map((p) => (
+-          <Glass key={p.id} glow={p.id === plan.id ? "violet" : undefined} className="p-5">
+-            <div className="flex items-center justify-between"><span className="font-display text-lg">{p.name}</span>{p.id === plan.id && <Chip tone="violet">current</Chip>}</div>
+-            <div className="mt-2 font-display text-3xl font-semibold">{gbp(p.monthlyGBP, 0)}<span className="text-sm text-flw-mute">/mo</span></div>
+-            <div className="text-xs text-flw-mute">{p.includedMinutes} min · {gbp(p.overagePerMinGBP)}/min after · setup {p.setupFeeGBP ? gbp(p.setupFeeGBP, 0) : "free"}</div>
+-            <ul className="mt-3 space-y-1 text-sm text-flw-mute">{p.features.map((f) => <li key={f}>· {f}</li>)}</ul>
+-            <div className="mt-3 text-[11px] text-flw-mute">Est. gross margin at allowance: {(((p.monthlyGBP - p.includedMinutes * GBP_PER_MIN) / p.monthlyGBP) * 100).toFixed(0)}% (provider cost only)</div>
+-          </Glass>
+-        ))}
+-      </div>
+-    </>
++    </Glass>
+   );
+ }
++
++function UsageTotals({ data }: { data: WorkspaceUsage }) {
++  return <>
++    <div className="overflow-x-auto">
++      <table className="w-full text-left" aria-label="Recorded workspace usage">
++        <thead><tr><th scope="col">Meter</th><th scope="col" className="text-right">Non-simulated records</th><th scope="col" className="text-right">Simulated records</th></tr></thead>
++        <tbody>{METERS.map(([key, label]) => (
++          <tr key={key} className="border-t border-flw-line/60">
++            <th scope="row" className="py-2 font-normal">{label}</th>
++            <td className="text-right font-mono" data-testid={`recorded-${key}`}>{data.live[key]}</td>
++            <td className="text-right font-mono" data-testid={`simulated-${key}`}>{data.simulated[key]}</td>
++          </tr>
++        ))}</tbody>
++      </table>
++    </div>
++    <p>{data.eventCount} recorded usage {data.eventCount === 1 ? "event" : "events"} this month.</p>
++  </>;
++}
++
++export default function Usage() {
++  const { mode, signedIn, org, user } = useDataMode();
++  const month = new Date().toISOString().slice(0, 7);
++  const canRead = org?.role === "owner" || org?.role === "admin";
++  return <>
++    <Heading kicker="Usage" title="Workspace usage"><Chip tone="amber">Read-only</Chip></Heading>
++    <p className="mb-4 text-sm text-flw-mute">Usage records are not charges or invoices. This preview does not show a subscription plan.</p>
++    {mode === "loading" && <p role="status">Loading workspace…</p>}
++    {mode === "demo" && <p>{signedIn ? "Return to your workspace to view usage." : "Sign in to view your workspace usage."}</p>}
++    {mode === "unavailable" && <p>Your workspace could not be loaded. No totals are shown.</p>}
++    {mode === "no_workspace" && <p>Select or create a workspace to see usage.</p>}
++    {mode === "live" && org && (canRead
++      ? <WorkspaceMeters key={JSON.stringify([user?.id, org.organization.id, org.role, month])}
++          orgId={org.organization.id} name={org.organization.name} month={month} />
++      : <p>Only workspace owners and admins can view recorded usage.</p>)}
++  </>;
++}
+--- /dev/null
++++ b/apps/previews/src/lib/live/workspace-usage.ts
+@@ -0,0 +1,37 @@
++// The exact Studio release reads the operational usage summary, not the billing ledger.
++export const METERS = [
++  ["call_minutes", "Call minutes"], ["sms_messages", "SMS messages"],
++  ["llm_tokens", "Model tokens"], ["tts_characters", "Speech characters"],
++] as const;
++
++type MeterKey = typeof METERS[number][0];
++type MeterValues = Record<MeterKey, string>;
++export type WorkspaceUsage = {
++  live: MeterValues; simulated: MeterValues; eventCount: number;
++};
++
++function isRecord(value: unknown): value is Record<string, unknown> {
++  return typeof value === "object" && value !== null && !Array.isArray(value);
++}
++
++function readMeters(value: unknown): MeterValues | null {
++  if (!isRecord(value)) return null;
++  const out = {} as MeterValues;
++  for (const [key] of METERS) {
++    const amount = value[key];
++    // Decimal arrives as text. Keep precision and never coerce missing values to zero.
++    if (typeof amount !== "string" || !/^\d{1,40}(?:\.\d{1,4})?$/.test(amount)) return null;
++    out[key] = amount;
++  }
++  return out;
++}
++
++export function readWorkspaceUsage(value: unknown, month: string): WorkspaceUsage | null {
++  if (!isRecord(value) || !/^\d{4}-(?:0[1-9]|1[0-2])$/.test(month) || value.month !== month) return null;
++  const count = value.event_count;
++  if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) return null;
++  const live = readMeters(value.live), simulated = readMeters(value.simulated);
++  if (!live || !simulated) return null;
++  if (count === 0 && [...Object.values(live), ...Object.values(simulated)].some((n) => /[1-9]/.test(n))) return null;
++  return { live, simulated, eventCount: count };
++}
+--- /dev/null
++++ b/apps/previews/src/lib/live/workspace-usage.test.ts
+@@ -0,0 +1,25 @@
++import { describe, expect, it } from "vitest";
++import { readWorkspaceUsage } from "./workspace-usage";
++
++const month = "2026-12";
++const zero = { call_minutes: "0", sms_messages: "0.0000", llm_tokens: "0", tts_characters: "0" };
++const sample = { month, live: { ...zero, call_minutes: "9007199254740993.0001" }, simulated: zero, event_count: 1 };
++
++describe("Studio workspace usage response", () => {
++  it("preserves the exact decimal even outside JavaScript's safe integer range", () => {
++    expect(readWorkspaceUsage(sample, month)?.live.call_minutes).toBe("9007199254740993.0001");
++  });
++  it("accepts a separately confirmed empty month", () => {
++    expect(readWorkspaceUsage({ ...sample, live: zero, event_count: 0 }, month)?.eventCount).toBe(0);
++  });
++  it.each([
++    null, [], { ...sample, month: "2026-11" }, { ...sample, event_count: 0 },
++    { ...sample, event_count: -1 }, { ...sample, event_count: "1" }, { ...sample, event_count: 1.1 },
++    { ...sample, live: {} }, { ...sample, simulated: { ...zero, llm_tokens: -1 } },
++    { ...sample, live: { ...zero, llm_tokens: "NaN" } },
++    { ...sample, live: { ...zero, llm_tokens: "-1.25" } },
++    { ...sample, live: { ...zero, llm_tokens: "0.00001" } },
++  ])("rejects malformed, contradictory or stale data", (data) => {
++    expect(readWorkspaceUsage(data, month)).toBeNull();
++  });
++});
