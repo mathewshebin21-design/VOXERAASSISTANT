@@ -1,0 +1,89 @@
+name: VOXERA composed priority handoff and callback
+on:
+  push:
+    branches: [codex/voxera-ci-only-db-20261203]
+    paths:
+      - .github/workflows/voxera-ci-priority-compose.yml
+      - qa/priority-compose/**
+permissions:
+  contents: read
+jobs:
+  callback:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/codex/voxera-ci-only-db-20261203'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [16, 18]
+    services:
+      fixture:
+        image: postgres:${{ matrix.pg }}
+        env:
+          POSTGRES_PASSWORD: postgres-ci-only
+        ports: ['5432/tcp']
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify fixtures and install frozen test dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --exit-code fdbcd8c64db4296ec3dbd7589528cba37501c43f HEAD -- services/api apps/previews || exit 1
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          for file in ("services/api/vercel.json", "apps/previews/vercel.json"):
+              assert json.loads(Path(file).read_text())["git"]["deploymentEnabled"]["codex/voxera-ci-only-db-20261203"] is False
+          PY
+          echo "1b2e89e234fbeff0767309981e8d1e5d7fb38722df422761558a24f373093633  qa/priority-compose/test_priority_compose.py" | sha256sum -c -
+          echo "da1ac5b807970a1ee216baf296c57cb021efa785b9310b88c3c4a99cccab6cd5  qa/priority-compose/_qa_priority_routing.py" | sha256sum -c -
+          clean_home="$(mktemp -d "$RUNNER_TEMP/voxera-callback-home.XXXXXX")"
+          env -i PATH="$PATH" HOME="$clean_home" python3 -m venv "$RUNNER_TEMP/voxera-callback-uv"
+          env -i PATH="$PATH" HOME="$clean_home" PIP_CONFIG_FILE=/dev/null \
+            "$RUNNER_TEMP/voxera-callback-uv/bin/python" -m pip --isolated install \
+            --disable-pip-version-check --no-deps --only-binary=:all: 'uv==0.11.32'
+          (cd services/api; env -i PATH="$PATH" HOME="$clean_home" UV_NO_CONFIG=1 \
+            "$RUNNER_TEMP/voxera-callback-uv/bin/uv" sync --frozen --python 3.12)
+      - name: Test priority handoff and callback with isolated persistence
+        shell: bash
+        env:
+          SIDECAR_PORT: ${{ job.services.fixture.ports[5432] }}
+          EXPECTED_MAJOR: ${{ matrix.pg }}
+        run: |
+          set -euo pipefail
+          clean_home="$(mktemp -d "$RUNNER_TEMP/voxera-callback-tests.XXXXXX")"
+          [[ "$SIDECAR_PORT" =~ ^[0-9]{1,5}$ ]]
+          sql() {
+            local password=$1; shift
+            env -i PATH="$PATH" HOME="$clean_home" PGPASSWORD="$password" PGCONNECT_TIMEOUT=4 \
+              psql -X --no-password -v ON_ERROR_STOP=1 -h 127.0.0.1 -p "$SIDECAR_PORT" "$@"
+          }
+          test "$(sql postgres-ci-only -U postgres -d postgres -Atc "select current_database(), session_user,
+             current_setting('server_version_num')::int/10000,
+             (select count(*)=0 from pg_database where datname in ('voxera','voxera_test'))::text")" = "postgres|postgres|$EXPECTED_MAJOR|true"
+          sql postgres-ci-only -U postgres -d postgres -f services/api/deploy/init-roles.sql
+          test "$(sql owner-dev-only -U voxera_owner -d voxera_test -Atc 'select current_database(),session_user')" = 'voxera_test|voxera_owner'
+          test "$(sql app-dev-only -U voxera_app -d voxera_test -Atc "select current_database(),session_user,
+             (not rolsuper and not rolbypassrls)::text from pg_roles where rolname=session_user")" = 'voxera_test|voxera_app|true'
+          cp qa/priority-compose/test_priority_compose.py services/api/tests/test_ci_priority_compose.py
+          cp qa/priority-compose/_qa_priority_routing.py services/api/tests/_qa_priority_routing.py
+          (
+            cd services/api
+            env -i PATH="$PATH" HOME="$clean_home" PYTHONDONTWRITEBYTECODE=1 \
+              VOXERA_ENV=test VOXERA_JWT_SECRET=fixture-callback-secret-not-used-outside-ci \
+              VOXERA_DATABASE_URL="postgresql+psycopg://voxera_app:app-dev-only@127.0.0.1:$SIDECAR_PORT/voxera_test" \
+              VOXERA_MIGRATION_DATABASE_URL="postgresql+psycopg://voxera_owner:owner-dev-only@127.0.0.1:$SIDECAR_PORT/voxera_test" \
+              VOXERA_MEDIA_ENABLED=false VOXERA_SIP_ENABLED=false VOXERA_LIVE_LLM_TOKENS_PER_ORG_MONTH=0 \
+              VOXERA_LIVE_LLM_TOKENS_GLOBAL_MONTH=0 VOXERA_LIVE_TTS_CHARS_PER_ORG_MONTH=0 \
+              VOXERA_LIVE_TTS_CHARS_GLOBAL_MONTH=0 HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 NO_PROXY=localhost,127.0.0.1 \
+              .venv/bin/python -m pytest -q -p no:cacheprovider \
+                tests/test_ci_priority_compose.py tests/test_phone_pilot_synthetic_path.py
+          )
+          test "$(sql owner-dev-only -U voxera_owner -d voxera_test -Atc 'select version_num from alembic_version')" = '0018'
+          echo "Synthetic priority routing and transactional callback behavior verified on disposable PG$EXPECTED_MAJOR. No provider or phone."
