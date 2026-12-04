@@ -1,0 +1,170 @@
+name: VOXERA Studio combined real usage and export
+on:
+  push:
+    branches: [codex/voxera-ci-only-db-20261203]
+    paths:
+      - .github/workflows/voxera-ci-studio-paired-usage-export.yml
+      - qa/studio-paired-usage-export/**
+permissions:
+  contents: read
+jobs:
+  browser:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/codex/voxera-ci-only-db-20261203'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      fixture:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres-ci-only
+        ports: ['127.0.0.1:5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: ci-source
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: a1c8b33a03602f88ff82a224e6050f427f334641
+          path: baseline
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: c36ce8c8e7912bb35a99938da5fed56243ad3881
+          path: qa-overlay
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: c3ca0e635303fbfb9cf88016c1ec8c7c54dfe125
+          path: deps-overlay
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - name: Reconstruct eleven exact blobs and preserve API and schema
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          for path in ("services/api/vercel.json", "apps/previews/vercel.json"):
+              settings = json.loads((Path("ci-source") / path).read_text())
+              assert settings["git"]["deploymentEnabled"]["codex/voxera-ci-only-db-20261203"] is False
+          PY
+          echo "dc003b0793285c735abef92bde2dd06ece2758e0e073e83957d7965667fff1c9  ci-source/qa/saas-0016/overlay.txt" | sha256sum -c -
+          test "$(git -C baseline rev-parse HEAD)" = a1c8b33a03602f88ff82a224e6050f427f334641
+          test "$(git -C qa-overlay rev-parse HEAD)" = c36ce8c8e7912bb35a99938da5fed56243ad3881
+          test "$(git -C deps-overlay rev-parse HEAD)" = c3ca0e635303fbfb9cf88016c1ec8c7c54dfe125
+          while read -r hash origin file; do
+            test "$(git -C "$origin" ls-tree HEAD -- "$file" | cut -d' ' -f1)" = 100644
+            test ! -L "baseline/$file"
+            mkdir -p "$(dirname "baseline/$file")"
+            git -C "$origin" show "HEAD:$file" > "baseline/$file"
+            test "$(git hash-object "baseline/$file")" = "$hash"
+            chmod 644 "baseline/$file"
+          done < ci-source/qa/saas-0016/overlay.txt
+          diff -u <(awk '{print $3}' ci-source/qa/saas-0016/overlay.txt | LC_ALL=C sort) \
+            <({ git -C baseline diff --name-only HEAD; git -C baseline ls-files --others --exclude-standard; } | LC_ALL=C sort)
+          git -C baseline diff --exit-code HEAD -- services/api/app services/api/migrations services/api/vercel.json apps/previews/vercel.json
+          test "$(wc -l < ci-source/qa/saas-0016/overlay.txt)" = 11
+          for dir in baseline baseline/services/api baseline/apps/previews; do
+            test -z "$(find "$dir" -maxdepth 1 \( -name '.env' -o -name '.env.*' \) ! -name '.env.example' -print)"
+          done
+      - name: Apply exactly reviewed restricted text-scope changes
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "81a5da46aae7f20ebb41ccc20994cdc842a08de3b02ca7fad92f1f101aac8b5f  ci-source/qa/text-gate-0016/restricted-cut.patch" | sha256sum -c -
+          echo "ebd93f25cf8f4a76c3b63cc7c15f6aaaeb545959e2a5d73c5ce7893693971bad  ci-source/qa/text-gate-0016/paths.sha256" | sha256sum -c -
+          echo "26f9a1faca7b0248baa4f782ad130c653a96172c46f14d383ba730c7c58b6107  ci-source/qa/text-gate-0016/rehearse.sh" | sha256sum -c -
+          echo "ee706e438aa86fc98db63db903021561a7dbde39ecfd2f3462a9d7ae2df60ac0  ci-source/qa/text-gate-0016/loopback-text-only.cjs" | sha256sum -c -
+          inputs="$PWD/ci-source/qa/text-gate-0016"
+          test "$(wc -l < "$inputs/paths.sha256")" = 32
+          diff -u <(awk '{print $2}' "$inputs/paths.sha256" | LC_ALL=C sort) \
+            <(git -C baseline apply --numstat "$inputs/restricted-cut.patch" | cut -f3 | LC_ALL=C sort)
+          while read -r hash path; do
+            [[ "$hash" =~ ^[0-9a-f]{64}$ ]]
+            case "$path" in
+              apps/previews/next.config.mjs|apps/previews/src/*|services/api/app/*|qa/check_text_scope.py|qa/check_text_scope_web.mjs|qa/check_text_scope_paired.mjs) ;;
+              *) exit 1 ;;
+            esac
+            [[ "/$path/" != *"/../"* && "/$path/" != *"/./"* && ! -L "baseline/$path" ]]
+          done < "$inputs/paths.sha256"
+          git -C baseline apply --check --whitespace=error "$inputs/restricted-cut.patch"
+          git -C baseline apply --whitespace=error "$inputs/restricted-cut.patch"
+          (cd baseline; sha256sum -c "$inputs/paths.sha256")
+      - name: Apply six exact UI-only scope changes after verifying the pinned gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "0d38fd7ff29d3fc143698df42ce2acb81e4d76ca34e77f9e1341445cfdb28c86  ci-source/qa/studio-ui-0016/paths.sha256" | sha256sum -c -
+          echo "bd7430bfd1ff9b0134cd1453088275952e383aa4770473caf6ad9ac10eda98a7  ci-source/qa/studio-ui-0016/workspace-copy.patch" | sha256sum -c -
+          echo "c9bacdf1eb89c46ade301fe41c28b12034b62d8897cc01afe857362e5012dc49  ci-source/qa/studio-ui-0016/desk-built.mjs" | sha256sum -c -
+          inputs="$PWD/ci-source/qa/studio-ui-0016"
+          test "$(wc -l < "$inputs/paths.sha256")" = 6
+          diff -u <(awk '{print $2}' "$inputs/paths.sha256" | LC_ALL=C sort) \
+            <(git -C baseline apply --numstat "$inputs/workspace-copy.patch" | cut -f3 | LC_ALL=C sort)
+          while read -r hash path; do
+            [[ "$hash" =~ ^[0-9a-f]{64}$ ]]
+            case "$path" in
+              apps/previews/src/app/atelier/studio/diary/page.tsx|apps/previews/src/app/flow/app/desk/page.tsx|apps/previews/src/app/flow/app/page.tsx|apps/previews/src/components/command/live-ops.tsx|apps/previews/src/components/flow/live-pulse.tsx|apps/previews/src/components/flow/shell.tsx) ;;
+              *) exit 1 ;;
+            esac
+            test ! -L "baseline/$path"
+          done < "$inputs/paths.sha256"
+          git -C baseline apply --check --whitespace=error "$inputs/workspace-copy.patch"
+          git -C baseline apply --whitespace=error "$inputs/workspace-copy.patch"
+          (cd baseline; sha256sum -c "$inputs/paths.sha256")
+      - name: Verify the exact combined trial source and unchanged text scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          checkout="$PWD/ci-source"
+          export_patch="$checkout/qa/studio-export-scope/export-scope.patch"
+          usage_patch="$checkout/qa/studio-usage-readonly/usage.patch"
+          echo "5d59b2281a9d137e074a10c26e3be001fcca8a3d5aee84360dc83e73574b90de  $export_patch" | sha256sum -c -
+          echo "6b11666924898bc8b7e6b3ecab7f21d20584d5dc9715c345865973da33aa02bf  $usage_patch" | sha256sum -c -
+          cd baseline
+          git add -f -- .
+          base="$(git write-tree)"
+          test "$base" = acc2bb3d1508d625cc6e52fb7b0a75b9fbf6e6f4
+          (git apply --numstat "$export_patch"; git apply --numstat "$usage_patch") | cut -f3 | LC_ALL=C sort > "$RUNNER_TEMP/combined-paths.txt"
+          diff -u <(printf '%s\n' apps/previews/src/app/flow/app/usage/page.tsx apps/previews/src/app/flow/app/workspace/page.tsx apps/previews/src/lib/live/workspace-usage.test.ts apps/previews/src/lib/live/workspace-usage.ts services/api/app/routers/orgs.py) "$RUNNER_TEMP/combined-paths.txt"
+          git apply --check --whitespace=error "$export_patch" "$usage_patch"
+          git apply --whitespace=error "$export_patch" "$usage_patch"
+          git add -f -- .
+          candidate="$(git write-tree)"
+          test "$candidate" = f7f500077e8d2e8bad56bb118f492f05c4646d77
+          git diff --name-only "$base" "$candidate" | LC_ALL=C sort | diff -u "$RUNNER_TEMP/combined-paths.txt" -
+          git diff --exit-code "$base" "$candidate" -- services/api/migrations services/api/vercel.json apps/previews/vercel.json apps/previews/src/lib/server/text-scope.ts services/api/app/text_scope.py
+          echo "PASS: exact Studio combined source tree f7f500077e8d2e8bad56bb118f492f05c4646d77; only five approved paths; text scope and migrations unchanged."
+
+      - name: Install public frozen dependencies and build both test entry points
+        shell: bash
+        run: |
+          set -euo pipefail
+          clean_home="$(mktemp -d "$RUNNER_TEMP/voxera-saas-home.XXXXXX")"
+          env -i PATH="$PATH" HOME="$clean_home" python3 -m venv "$RUNNER_TEMP/voxera-saas-uv"
+          env -i PATH="$PATH" HOME="$clean_home" PIP_CONFIG_FILE=/dev/null \
+            "$RUNNER_TEMP/voxera-saas-uv/bin/python" -m pip --isolated install \
+            --disable-pip-version-check --no-deps --only-binary=:all: 'uv==0.11.32'
+          (cd baseline/services/api; env -i PATH="$PATH" HOME="$clean_home" UV_NO_CONFIG=1 \
+            "$RUNNER_TEMP/voxera-saas-uv/bin/uv" sync --frozen --python 3.12)
+          (cd baseline/apps/previews; env -i HOME="$clean_home" PATH="$PATH" npm ci --no-audit --no-fund)
+          env -i HOME="$clean_home" PATH="$PATH" npm install --prefix "$RUNNER_TEMP/voxera-pw" \
+            --no-package-lock --no-save --no-audit --no-fund playwright@1.63.0
+          env -i HOME="$clean_home" PATH="$PATH" PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/voxera-browsers" \
+            "$RUNNER_TEMP/voxera-pw/node_modules/.bin/playwright" install --with-deps chromium
+          (cd baseline/apps/previews; env -i HOME="$clean_home" PATH="$PATH" \
+            VOXERA_API_URL=http://127.0.0.1:8000 NEXT_TELEMETRY_DISABLED=1 NODE_USE_ENV_PROXY=1 \
+            HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 NO_PROXY=localhost,127.0.0.1 npm run build)
+
+      - name: Verify real combined browser, API, PG16, audit and cleanup
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash ci-source/qa/studio-paired-usage-export/rehearse.sh
