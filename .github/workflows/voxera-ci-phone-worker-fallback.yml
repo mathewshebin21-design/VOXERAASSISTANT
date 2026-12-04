@@ -1,0 +1,55 @@
+name: VOXERA offline phone worker fail-closed path
+on:
+  push:
+    branches: [codex/voxera-ci-only-db-20261203]
+    paths:
+      - .github/workflows/voxera-ci-phone-worker-fallback.yml
+      - qa/phone-worker-fallback/**
+permissions:
+  contents: read
+jobs:
+  worker:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/codex/voxera-ci-only-db-20261203'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: ci-source
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: a1c8b33a03602f88ff82a224e6050f427f334641
+          path: pinned
+          persist-credentials: false
+      - name: Verify and apply only the pinned offline worker patch
+        run: |
+          set -euo pipefail
+          test "$(git -C pinned rev-parse HEAD)" = a1c8b33a03602f88ff82a224e6050f427f334641
+          git -C ci-source diff --exit-code 46f220ad69a0d01e367b8c9c519030852b8fae30 HEAD -- services apps
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          for path in ("services/api/vercel.json", "apps/previews/vercel.json"):
+              assert json.loads((Path("ci-source") / path).read_text())["git"]["deploymentEnabled"]["codex/voxera-ci-only-db-20261203"] is False
+          PY
+          echo "9cb98db69b83586db4bcca4be3291305c3c3b6f5a0a87e1ffc837197b82178af  ci-source/qa/phone-worker-fallback/combined.patch" | sha256sum -c -
+          git -C pinned apply --check ../ci-source/qa/phone-worker-fallback/combined.patch
+          git -C pinned apply ../ci-source/qa/phone-worker-fallback/combined.patch
+          diff -u <(git -C pinned diff --name-only) <(printf '%s\n' services/voice-worker/{tests/test_livekit_entrypoint.py,tests/test_session.py,voxera_worker/livekit_agent.py,voxera_worker/session.py})
+      - name: Run SDK-shaped fixture and session regressions without a provider
+        working-directory: pinned/services/voice-worker
+        run: |
+          set -euo pipefail
+          clean_home="$(mktemp -d "$RUNNER_TEMP/voxera-worker-fallback.XXXXXX")"
+          env -i PATH="$PATH" HOME="$clean_home" python3 -m venv "$RUNNER_TEMP/voxera-phone-fallback-uv"
+          env -i PATH="$PATH" HOME="$clean_home" PIP_CONFIG_FILE=/dev/null \
+            "$RUNNER_TEMP/voxera-phone-fallback-uv/bin/python" -m pip --isolated install \
+            --disable-pip-version-check --no-deps --only-binary=:all: 'uv==0.11.32'
+          env -i PATH="$PATH" HOME="$clean_home" UV_NO_CONFIG=1 \
+            "$RUNNER_TEMP/voxera-phone-fallback-uv/bin/uv" sync --frozen --python 3.12 --extra livekit
+          env -i PATH="$PATH" HOME="$clean_home" PYTHONDONTWRITEBYTECODE=1 \
+            HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 \
+            .venv/bin/python -m pytest -q tests/test_session.py tests/test_livekit_entrypoint.py
+          echo "PASS: restricted worker entrypoint and session; offline SDK-shaped effects; no real call."

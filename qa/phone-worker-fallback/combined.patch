@@ -1,0 +1,251 @@
+--- a/services/voice-worker/voxera_worker/session.py
++++ b/services/voice-worker/voxera_worker/session.py
+@@ -38,6 +38,9 @@
+     "but I can't confirm they'll reach the team. Could I take your name, please?"
+ )
+ MESSAGE_STEPS = ("And the best number to reach you on?", "And briefly, what is it about?")
++PHONE_CUTOFF = "telephone FAQ fallback unavailable"
++PHONE_RECOVERY = "Sorry, I can’t confirm that answer. Please don’t share personal details on this call."
++PHONE_NO_MESSAGE = "I'm sorry, I can't continue or take a message on this call. Please contact the business directly."
+ MESSAGE_DONE = (
+     "Thank you. I can't confirm the team received your message. "
+     "Please contact the business directly if you need a response."
+@@ -105,6 +108,7 @@
+         turn_deadline: float = 12.0,
+         max_failures: int = 2,
+         max_call_seconds: float = 15 * 60,
++        allow_message_fallback: bool = True,
+         on_handoff: Callable[[dict], None] | None = None,
+         recorder: CallRecorder | None = None,
+         clock: Callable[[], float] = time.monotonic,
+@@ -113,6 +117,7 @@
+         self.language = language or LanguageGate()
+         self.filler_after, self.turn_deadline = filler_after, turn_deadline
+         self.max_failures, self.max_call_seconds = max_failures, max_call_seconds
++        self.allow_message_fallback = allow_message_fallback
+         self.on_handoff = on_handoff
+         self.recorder = recorder
+         self.clock = clock
+@@ -140,7 +145,11 @@
+         try:
+             if self.closed:
+                 rec.outcome = "closed"
+-                yield await self._say(rec, ENDED if self.close_reason == "credential mismatch" else CLOSING)
++                ending = {
++                    "credential mismatch": ENDED,
++                    PHONE_CUTOFF: PHONE_NO_MESSAGE,
++                }.get(self.close_reason, CLOSING)
++                yield await self._say(rec, ending)
+                 return
+             if self.clock() - self.started > self.max_call_seconds:
+                 self.closed, self.close_reason, rec.outcome = True, "time limit reached", "closed"
+@@ -149,6 +158,13 @@
+             self.language.observe(detected_language, confidence)
+             rec.language = self.language.current
+             if self.message_mode:
++                if not self.allow_message_fallback:
++                    self.message_mode = False
++                    self.message.clear()
++                    self.message_saved = False
++                    self.closed, self.close_reason, rec.outcome = True, PHONE_CUTOFF, "closed"
++                    yield await self._say(rec, PHONE_NO_MESSAGE)
++                    return
+                 rec.outcome = "message_mode"
+                 yield await self._say(rec, await self._message_step(caller_text))
+                 return
+@@ -207,8 +223,11 @@
+                 rec.reply += item
+                 yield item
+             self.failures = 0
+-            rec.tools, rec.server_metrics, rec.first_text_ms = events.tools, events.metrics, events.first_text_ms
+-            if events.handoff:
++            # Generic action metadata is not an authenticated action receipt.
++            rec.server_metrics, rec.first_text_ms = events.metrics, events.first_text_ms
++            if self.allow_message_fallback:
++                rec.tools = events.tools
++            if self.allow_message_fallback and events.handoff:
+                 rec.handoff = events.handoff
+                 self.handoffs.append(events.handoff)
+                 if self.on_handoff:
+@@ -224,10 +243,14 @@
+             self.history.pop()  # the brain never answered this caller turn; keep history consistent
+             self.failures += 1
+             if self.failures >= self.max_failures:
++                if not self.allow_message_fallback:
++                    self.closed, self.close_reason = True, PHONE_CUTOFF
++                    yield await self._say(rec, PHONE_NO_MESSAGE)
++                    return
+                 self.message_mode = True
+                 yield await self._say(rec, MESSAGE_START)
+             else:
+-                yield await self._say(rec, RECOVERY)
++                yield await self._say(rec, RECOVERY if self.allow_message_fallback else PHONE_RECOVERY)
+         finally:
+             task.cancel()
+ 
+@@ -284,6 +307,7 @@
+             "media startup failed",
+             "speech transcription unavailable",
+             "notice playback not confirmed",
++            PHONE_CUTOFF,
+         ):
+             status, outcome = "failed", None
+         await self.recorder.end(status, outcome, self.close_reason or reason)
+--- a/services/voice-worker/voxera_worker/livekit_agent.py
++++ b/services/voice-worker/voxera_worker/livekit_agent.py
+@@ -169,7 +169,10 @@
+         return
+     brain = BrainClient(api, "", tokens, worker=True)
+     call = CallSession(
+-        brain, language=LanguageGate(accepted=accepted, current=default), recorder=CallRecorder(api, tokens)
++        brain,
++        language=LanguageGate(accepted=accepted, current=default),
++        recorder=CallRecorder(api, tokens),
++        allow_message_fallback=not is_phone(caller),
+     )
+     if ref is not None:
+         call.conversation_id = ref  # phone brain turn must match the signed call reference
+--- a/services/voice-worker/tests/test_session.py
++++ b/services/voice-worker/tests/test_session.py
+@@ -12,9 +12,13 @@
+     FILLER,
+     MESSAGE_DONE,
+     MESSAGE_START,
++    PHONE_CUTOFF,
++    PHONE_NO_MESSAGE,
++    PHONE_RECOVERY,
+     RECOVERY,
+     CallSession,
+     LanguageGate,
++    call_outcome,
+ )
+ 
+ 
+@@ -109,6 +113,78 @@
+     assert len(fb.requests) == 2  # the brain is not called again in message mode
+ 
+ 
++def test_phone_faq_failure_closes_without_collecting_contact_details():
++    async def exercise():
++        fb = FakeBrain([(500, [], 0, 0), (500, [], 0, 0)])
++        session = CallSession(fb.client(), allow_message_fallback=False)
++        assert await say(session, "Hi") == PHONE_RECOVERY
++        assert await say(session, "Hello?") == PHONE_NO_MESSAGE
++        assert await say(session, "No response?") == PHONE_NO_MESSAGE
++        assert session.closed and session.close_reason == "telephone FAQ fallback unavailable"
++        assert not session.message_mode and not session.message and not session.message_saved
++        assert len(fb.requests) == 2
++
++    asyncio.run(exercise())
++
++
++def test_phone_does_not_capture_or_report_unverified_actions():
++    async def exercise():
++        class Recorder:
++            def __init__(self):
++                self.ended = []
++                self.events = []
++
++            def add(self, events):
++                self.events.extend(events)
++
++            async def save_fallback(self, *_):
++                pytest.fail("phone entered legacy callback save")
++
++            async def end(self, *args):
++                self.ended.append(args)
++
++        recorder = Recorder()
++        synthetic = FakeBrain(
++            [
++                (
++                    200,
++                    ok(
++                        "No action taken.",
++                        tools=("book_appointment",),
++                        handoff={"outcome": "transferred", "staff": "Synthetic"},
++                    ),
++                    0,
++                    0,
++                ),
++                (500, [], 0, 0),
++                (500, [], 0, 0),
++            ]
++        )
++        session = CallSession(
++            synthetic.client(),
++            allow_message_fallback=False,
++            recorder=recorder,
++            on_handoff=lambda _event: pytest.fail("phone reported an unverified handoff"),
++        )
++        assert await say(session, "Request help") == "No action taken."
++        assert call_outcome(session) == ("completed", "answered")
++        assert not session.turns[0].tools and not session.handoffs
++        assert all(e["kind"] not in ("handoff", "tool") for e in recorder.events)
++        assert await say(session, "First failure") == PHONE_RECOVERY
++        assert await say(session, "Second failure") == PHONE_NO_MESSAGE
++        await session.finish()
++        assert recorder.ended == [("failed", None, PHONE_CUTOFF)]
++
++        seeded = CallSession(synthetic.client(), allow_message_fallback=False, recorder=recorder)
++        seeded.message_mode = True
++        seeded.message = ["fictional previous detail"]
++        assert await say(seeded, "Don't store this") == PHONE_NO_MESSAGE
++        assert not seeded.message and not seeded.message_mode and not seeded.message_saved
++        assert len(synthetic.requests) == 3
++
++    asyncio.run(exercise())
++
++
+ async def test_a_success_resets_the_failure_count():
+     fb = FakeBrain([(500, [], 0, 0), (200, ok("Hi!"), 0, 0), (500, [], 0, 0)])
+     s = CallSession(fb.client())
+--- a/services/voice-worker/tests/test_livekit_entrypoint.py
++++ b/services/voice-worker/tests/test_livekit_entrypoint.py
+@@ -571,3 +571,46 @@
+     await ctx.callbacks[0]()
+     assert recordings[0].ends == [("failed", None, "speech transcription unavailable")]
+     assert events[-4:] == ["media_say", "media_say", "shutdown", "record_end"]
++
++
++@pytest.mark.parametrize("channel,mode,kind", [("phone", "live", SIP_KIND), ("simulated", "test", 0)])
++async def test_entrypoint_selects_restricted_fallback_after_brain_errors(monkeypatch, channel, mode, kind):
++    from voxera_worker.brain import BrainError
++    from voxera_worker.session import MESSAGE_START, PHONE_NO_MESSAGE, PHONE_RECOVERY, RECOVERY
++
++    ctx, events, recordings, sessions = setup(
++        monkeypatch, mode=mode, channel=channel, kind=kind, record_id="fixture-call-id"
++    )
++    attempts = []
++
++    async def reject(_self, *_args):
++        attempts.append(True)
++        raise BrainError("fictional brain unavailable")
++        yield ""  # make this a stub async generator
++
++    async def must_not_save(*_args):
++        pytest.fail("a phone failure tried to store caller information")
++
++    monkeypatch.setattr(worker.BrainClient, "stream", reject)
++    await worker.entrypoint(ctx)
++    assert len(sessions) == len(recordings) == 1
++    call = sessions[0].agent.call
++    if channel == "phone":
++        assert events.index("notice_recording_notice") < events.index("input_on")
++        monkeypatch.setattr(recordings[0], "save_fallback", must_not_save, raising=False)
++
++    async def reply():
++        return "".join([part async for part in call.reply("Fictional test turn")])
++
++    if channel == "phone":
++        assert await reply() == PHONE_RECOVERY
++        assert await reply() == PHONE_NO_MESSAGE
++        assert await reply() == PHONE_NO_MESSAGE
++        assert call.closed and not call.message_mode and not call.message
++        await call.finish()
++        assert recordings[0].ends == [("failed", None, "telephone FAQ fallback unavailable")]
++    else:
++        assert await reply() == RECOVERY
++        assert await reply() == MESSAGE_START
++        assert call.message_mode and not call.closed
++    assert len(attempts) == 2
