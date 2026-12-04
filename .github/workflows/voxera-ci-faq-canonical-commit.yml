@@ -1,0 +1,99 @@
+name: VOXERA canonical FAQ commit and scoped read
+on:
+  push:
+    branches: [codex/voxera-ci-only-db-20261203]
+    paths:
+      - .github/workflows/voxera-ci-faq-canonical-commit.yml
+      - qa/faq-canonical-commit/**
+permissions:
+  contents: read
+jobs:
+  ledger:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/codex/voxera-ci-only-db-20261203'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [16, 18]
+    services:
+      fixture:
+        image: postgres:${{ matrix.pg }}
+        env:
+          POSTGRES_PASSWORD: postgres-ci-only
+        ports: ['5432/tcp']
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Install the existing frozen test dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture_home="$(mktemp -d "$RUNNER_TEMP/voxera-faq-home.XXXXXX")"
+          env -i PATH="$PATH" HOME="$fixture_home" python3 -m venv "$RUNNER_TEMP/voxera-faq-uv"
+          env -i PATH="$PATH" HOME="$fixture_home" PIP_CONFIG_FILE=/dev/null \
+            "$RUNNER_TEMP/voxera-faq-uv/bin/python" -m pip --isolated install \
+            --disable-pip-version-check --no-deps --only-binary=:all: 'uv==0.11.32'
+          (cd services/api; env -i PATH="$PATH" HOME="$fixture_home" UV_NO_CONFIG=1 \
+            "$RUNNER_TEMP/voxera-faq-uv/bin/uv" sync --frozen --python 3.12)
+      - name: Verify canonical reviewed commit and scoped reader in one fixture
+        shell: bash
+        env:
+          SIDECAR_PORT: ${{ job.services.fixture.ports[5432] }}
+          EXPECTED_MAJOR: ${{ matrix.pg }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          for path in ("services/api/vercel.json", "apps/previews/vercel.json"):
+              settings = json.loads(Path(path).read_text())
+              assert settings["git"]["deploymentEnabled"]["codex/voxera-ci-only-db-20261203"] is False
+          PY
+          [[ "$SIDECAR_PORT" =~ ^[0-9]{1,5}$ ]]
+          command -v psql
+          exec_client() {
+            exec env -i PATH="$PATH" PGPASSWORD=postgres-ci-only PGCONNECT_TIMEOUT=4 \
+              stdbuf -oL -eL psql -X --no-password -v ON_ERROR_STOP=1 -h 127.0.0.1 -p "$SIDECAR_PORT" -U postgres "$@"
+          }
+          client() (exec_client "$@")
+          expected="postgres|postgres|postgres|$EXPECTED_MAJOR|true"
+          actual="$(client -d postgres -XAt -c "
+              select current_database(), session_user, current_user,
+                     current_setting('server_version_num')::int / 10000,
+                     (select count(*) = 0 from pg_roles where
+                         rolname in ('faq_fixture_owner','voxera_app','faq_canonical_reader'))::text")"
+          test "$actual" = "$expected"
+          client -d postgres <<'SQL'
+          CREATE ROLE faq_fixture_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
+          CREATE ROLE voxera_app NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
+          CREATE DATABASE voxera_faq_ledger_fixture OWNER faq_fixture_owner TEMPLATE template0;
+          SQL
+          git diff --exit-code e1303d5fb45a8d164f02133dcb966b7b8200a975 HEAD -- services apps qa/faq-ledger qa/faq-current-reader
+          test "$(git hash-object services/api/app/voice/phone_faq_publication.py)" = 0708421236f2859cb5297b9e2ccbf61ea535710c
+          test "$(git hash-object services/api/app/voice/phone_faq.py)" = a05676f2a852121269de91eee63dad672e3a9fda
+          test "$(git hash-object qa/faq-ledger/ledger.sql)" = 338831b117c2ac1bed8c26fdc53331b0a5472aac
+          client -d postgres <<'SQL'
+          CREATE ROLE faq_canonical_reader LOGIN PASSWORD 'canonical-reader-fixture-only' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
+          SQL
+          client -d voxera_faq_ledger_fixture -f qa/faq-ledger/verify.sql
+          pkg="$(mktemp -d "$RUNNER_TEMP/voxera-canonical.XXXXXX")"
+          mkdir -p "$pkg/app/voice"
+          touch "$pkg/app/__init__.py" "$pkg/app/voice/__init__.py"
+          for file in phone_faq.py phone_faq_curated.py phone_faq_review.py phone_faq_reviewer_grant.py; do
+            cp "services/api/app/voice/$file" "$pkg/app/voice/$file"
+          done
+          cp qa/faq-canonical-commit/phone_faq_publication.py "$pkg/app/voice/phone_faq_publication.py"
+          echo "8ecbc999237205724e4aeee39c2bfdc874f6d712f864c0d07f6547d26109f0c1  qa/faq-canonical-commit/compose_canonical.py" | sha256sum -c -
+          echo "feb02cc279fa7ea62d0981a516db707632fb393c8e4b449dce7870387454b449  qa/faq-canonical-commit/phone_faq_publication.py" | sha256sum -c -
+          env -i PATH="$PATH" PYTHONPATH="$pkg:$PWD/qa/faq-current-reader" PGPASSWORD=postgres-ci-only \
+            FIXTURE_SCOPE=disposable-canonical-faq FIXTURE_READER_PASSWORD=canonical-reader-fixture-only \
+            SIDECAR_PORT="$SIDECAR_PORT" EXPECTED_MAJOR="$EXPECTED_MAJOR" \
+            services/api/.venv/bin/python -B qa/faq-canonical-commit/compose_canonical.py
+          client -d postgres -c 'DROP DATABASE voxera_faq_ledger_fixture WITH (FORCE)'
+          test "$(client -d postgres -Atc "select count(*) from pg_database where datname='voxera_faq_ledger_fixture'")" = 0
