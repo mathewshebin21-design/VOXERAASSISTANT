@@ -28,7 +28,7 @@ function need(result, code, checkpoint) {
   return result.json;
 }
 async function signup(page, data) {
-  await page.goto(new URL("/flow/enter?mode=signup", BASE));
+  await page.goto(new URL("/flow/enter?mode=signup", BASE).href);
   await page.getByLabel("Your name").fill(data.name);
   await page.getByLabel("Business name").fill(data.business);
   await page.getByLabel("Email").fill(data.email);
@@ -38,7 +38,7 @@ async function signup(page, data) {
   return need(await api(page, "GET", "/me/organizations"), 200, "account workspace")[0].organization.id;
 }
 async function openStudio(page) {
-  await page.goto(new URL("/flow/app/studio", BASE));
+  await page.goto(new URL("/flow/app/studio", BASE).href);
   await page.getByTestId("studio-canvas").waitFor();
   await page.getByTestId("node-closed").click();
   return page.getByTestId("inspector").getByLabel("Message");
@@ -72,7 +72,7 @@ try {
   assert.ok(ip.token, "local fixture invitation exposure not configured");
   const invite = new URL("/flow/invite", BASE);
   invite.searchParams.set("token", ip.token);
-  await second.goto(invite);
+  await second.goto(invite.href);
   await second.getByRole("button", { name: "Accept invitation" }).click();
   await second.waitForURL("**/flow/app/workspace", { timeout: 15000 });
 

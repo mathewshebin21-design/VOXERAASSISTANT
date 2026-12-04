@@ -77,14 +77,14 @@ jobs:
           test "$(git hash-object services/api/app/voice/phone_faq.py)" = a05676f2a852121269de91eee63dad672e3a9fda
           test "$(git hash-object services/api/app/voice/phone_faq_publication.py)" = 0708421236f2859cb5297b9e2ccbf61ea535710c
           test "$(git hash-object qa/faq-ledger/ledger.sql)" = 338831b117c2ac1bed8c26fdc53331b0a5472aac
-          git diff --exit-code 9db1acb6cb153eb06cf978aa2a73faf8693f0e71 HEAD -- services apps qa/faq-ledger
+          git diff --exit-code e9ee125ebc45da1b0f8d0911f71a39a85ff72148 HEAD -- services apps qa/faq-ledger
           client -d postgres <<'SQL'
           CREATE ROLE faq_reader_one LOGIN PASSWORD 'reader-one-fixture-only' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
           CREATE ROLE faq_reader_two LOGIN PASSWORD 'reader-two-fixture-only' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
           SQL
           echo "3d551966519f4577dd4e2b839cd8b563723fe62fa85c41eb84e429f311ac0de5  qa/faq-current-reader/current_reader.py" | sha256sum -c -
           echo "1c312a4d472b3e0541ee5ea20fcdeac792b004e158d0ce9d5891c3f5dc5491e7  qa/faq-current-reader/test_current_reader.py" | sha256sum -c -
-          echo "70521dcc7b515409032ff3e333270a2596ddf575613c532cca128e0e013f24db  qa/faq-current-reader/verify_pg.py" | sha256sum -c -
+          echo "58231da67d64b3692bcf376fab96055f4e0390f34c7be56a44420c0f3e5a9fc5  qa/faq-current-reader/verify_pg.py" | sha256sum -c -
           env -i PATH="$PATH" PYTHONPATH="$PWD/services/api:$PWD/qa/faq-current-reader" \
             PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONDONTWRITEBYTECODE=1 \
             services/api/.venv/bin/python -m pytest --noconftest -c /dev/null -p no:cacheprovider \

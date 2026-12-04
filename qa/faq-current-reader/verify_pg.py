@@ -1,6 +1,7 @@
 """Execute only against the positively identified disposable GitHub sidecar."""
 
 import os
+from contextlib import suppress
 from datetime import timedelta
 from pathlib import Path
 from uuid import UUID
@@ -10,7 +11,7 @@ from app.voice import phone_faq as faq
 from app.voice import phone_faq_publication as pub
 from current_reader import read_fixture_turn
 from psycopg import sql
-from psycopg.errors import InsufficientPrivilege
+from psycopg.errors import InsufficientPrivilege, ObjectNotInPrerequisiteState
 from psycopg.types.json import Jsonb
 
 if os.environ.get("FIXTURE_SCOPE") != "disposable-faq-current-reader":
@@ -152,7 +153,12 @@ def main():
                     "fixture_reader_identity",
                 ):
                     denied(conn, sql.SQL("SELECT 1 FROM public.{}").format(sql.Identifier(t)))
-                denied(conn, "DELETE FROM public.fixture_current_faq")
+                assert conn.execute(
+                    "SELECT has_table_privilege(session_user, 'public.fixture_current_faq', 'DELETE')"
+                ).fetchone() == (False,)
+                # PostgreSQL may reject this non-updatable view before its grant check.
+                with suppress(ObjectNotInPrerequisiteState):
+                    denied(conn, "DELETE FROM public.fixture_current_faq")
                 conn.commit()
             assert read(a, ONE) == "The published services include Clinic One."
             assert read(b, TWO) == "The published services include Clinic Two."
