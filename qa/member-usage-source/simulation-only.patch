@@ -1,0 +1,25 @@
+--- a/app/routers/records.py
++++ b/app/routers/records.py
+@@ -33,6 +33,11 @@
+     return list(db.scalars(q.order_by(AuditLog.created_at.desc(), AuditLog.id).limit(limit)))
+ 
+ 
++# These namespaces belong to the existing server-side runtime meters in routers/live.py.
++# Do not extend here without reviewing member replays and the in-flight reservation ledger.
++_RUNTIME_USAGE_PREFIXES = ("llm-", "setup-", "tts-")
++
++
+ @router.post("/usage-events", response_model=UsageOut, status_code=status.HTTP_201_CREATED)
+ def record_usage(
+     body: UsageIn,
+@@ -41,7 +46,9 @@
+     request: Request,
+     response: Response,
+ ) -> UsageEvent:
+-    """Idempotent: replaying the same idempotency_key returns the original event (200) and never double-counts."""
++    """Members may record simulation only; exact replays return the original event."""
++    if body.source is not UsageSource.simulated or body.idempotency_key.startswith(_RUNTIME_USAGE_PREFIXES):
++        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Only simulation usage can be submitted here")
+     stmt = (
+         insert(UsageEvent)
+         .values(organization_id=ctx.org_id, **body.model_dump())
