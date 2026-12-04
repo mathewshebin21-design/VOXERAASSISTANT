@@ -175,6 +175,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          echo "910281c0fb4e62952bc5ae187a3393518c1848df481e80d7c43b8a8ca791b556  ci-source/qa/studio-two-editors/two-editors.mjs" | sha256sum -c -
-          echo "b328deee1fb1cf60f11694cd02f35c546b282c3a1d7079c0efbea7f51b0fb036  ci-source/qa/studio-two-editors/rehearse.sh" | sha256sum -c -
+          echo "cd1bf0fbbcab2a21ae73118c17ba52543a9035307f1708744389da295967837d  ci-source/qa/studio-two-editors/two-editors.mjs" | sha256sum -c -
+          echo "8f167796ca414eeaa6a0faabe0e790be55c6e9d2c95e7110a193834594df6c82  ci-source/qa/studio-two-editors/rehearse.sh" | sha256sum -c -
           bash ci-source/qa/studio-two-editors/rehearse.sh

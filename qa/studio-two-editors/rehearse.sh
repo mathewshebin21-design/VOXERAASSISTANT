@@ -85,7 +85,7 @@ test "$(curl --noproxy '*' -fsS http://127.0.0.1:8000/readyz)" = '{"status":"rea
         node --require "$helper" ../../qa/check_text_scope_paired.mjs
     env -i PATH="$PATH" HOME="$fixture_home" \
         NODE_PATH="$RUNNER_TEMP/voxera-pw/node_modules" PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/voxera-browsers" \
-        BASE_URL=http://127.0.0.1:3000 VOXERA_STUDIO_TWO_EDITOR_SCOPE=disposable-pg0016 \
+        BASE_URL=http://localhost:3000 VOXERA_STUDIO_TWO_EDITOR_SCOPE=disposable-pg0016 \
         node --require "$helper" "$root/ci-source/qa/studio-two-editors/two-editors.mjs"
 )
 counts="$(sql owner-dev-only -U voxera_owner -d voxera -Atc "

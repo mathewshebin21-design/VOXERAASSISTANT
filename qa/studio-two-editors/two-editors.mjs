@@ -2,10 +2,10 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
-const BASE = new URL(process.env.BASE_URL ?? "http://127.0.0.1:3100");
+const BASE = new URL(process.env.BASE_URL ?? "http://localhost:3000");
 if (
   process.env.VOXERA_STUDIO_TWO_EDITOR_SCOPE !== "disposable-pg0016"
-  || BASE.protocol !== "http:" || BASE.hostname !== "127.0.0.1" || !BASE.port
+  || BASE.protocol !== "http:" || BASE.hostname !== "localhost" || !BASE.port
   || BASE.username || BASE.password || BASE.pathname !== "/" || BASE.search || BASE.hash
 ) throw new Error("Expected the guarded disposable Studio rehearsal pair.");
 const { chromium } = createRequire(import.meta.url)("playwright");
