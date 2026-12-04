@@ -1,0 +1,88 @@
+name: VOXERA isolated FAQ session revocation race
+on:
+  push:
+    branches: [codex/voxera-ci-only-db-20261203]
+    paths:
+      - .github/workflows/voxera-ci-faq-session-race.yml
+      - qa/faq-session-race/**
+permissions:
+  contents: read
+jobs:
+  reviewer:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/codex/voxera-ci-only-db-20261203'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [16, 18]
+    services:
+      fixture:
+        image: postgres:${{ matrix.pg }}
+        env:
+          POSTGRES_PASSWORD: postgres-ci-only
+        ports: ['127.0.0.1:5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: ci-source
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: a1c8b33a03602f88ff82a224e6050f427f334641
+          path: pinned
+          persist-credentials: false
+      - name: Verify immutable 0016 source and test inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C pinned rev-parse HEAD)" = a1c8b33a03602f88ff82a224e6050f427f334641
+          git -C ci-source cat-file -e f23871fcbbf68c0da5f526c19f9b673b0f992a95^{commit}
+          git -C ci-source diff --exit-code f23871fcbbf68c0da5f526c19f9b673b0f992a95 HEAD -- services/api apps/previews
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          for p in ("services/api/vercel.json", "apps/previews/vercel.json"):
+              assert json.loads((Path("ci-source") / p).read_text())["git"]["deploymentEnabled"]["codex/voxera-ci-only-db-20261203"] is False
+          for base in ("pinned", "pinned/services/api"):
+              assert not any(p.name != ".env.example" for p in Path(base).glob(".env*"))
+          PY
+          echo "44773469d5d33d76c3d4d5b0d7bed4a023f630a08a842a7426929b0a4cc4f4f8  ci-source/qa/faq-session-race/test_faq_session_race.py" | sha256sum -c -
+          echo "fe5a8443e0d88a3ba037cc40e855a1035fa19a01c411ff351f9d532ccf6b64cd  ci-source/qa/faq-session-race/conftest.py" | sha256sum -c -
+      - name: Verify actual logout against a narrow receipt transaction
+        working-directory: pinned/services/api
+        shell: bash
+        env:
+          PG_MAJOR: ${{ matrix.pg }}
+        run: |
+          set -euo pipefail
+          clean_home="$(mktemp -d "$RUNNER_TEMP/voxera-faq-session-race.XXXXXX")"
+          env -i PATH="$PATH" HOME="$clean_home" python3 -m venv "$RUNNER_TEMP/voxera-faq-session-race-uv"
+          env -i PATH="$PATH" HOME="$clean_home" PIP_CONFIG_FILE=/dev/null \
+            "$RUNNER_TEMP/voxera-faq-session-race-uv/bin/python" -m pip --isolated install \
+            --disable-pip-version-check --no-deps --only-binary=:all: 'uv==0.11.32'
+          env -i PATH="$PATH" HOME="$clean_home" UV_NO_CONFIG=1 \
+            "$RUNNER_TEMP/voxera-faq-session-race-uv/bin/uv" sync --frozen --python 3.12
+          sql() {
+            env -i PATH="$PATH" HOME="$clean_home" PGPASSWORD=postgres-ci-only PGCONNECT_TIMEOUT=4 \
+              psql -X --no-password -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U postgres -d postgres "$@"
+          }
+          test "$(sql -Atc "select current_database(),session_user,current_setting('server_version_num')::int/10000,
+             (select count(*)=0 from pg_database where datname in ('voxera','voxera_test'))::text")" = "postgres|postgres|$PG_MAJOR|true"
+          sql -f deploy/init-roles.sql
+          fixtures="$GITHUB_WORKSPACE/ci-source/qa/faq-session-race"
+          env -i PATH="$PATH" HOME="$clean_home" GITHUB_ACTIONS="$GITHUB_ACTIONS" \
+            GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" GITHUB_REF="$GITHUB_REF" PG_MAJOR="$PG_MAJOR" \
+            VOXERA_FAQ_RACE_SIDECAR=fresh-0016 VOXERA_ENV=test \
+            VOXERA_JWT_SECRET=fictional-ci-jwt-for-faq-session-race-only \
+            VOXERA_DATABASE_URL=postgresql+psycopg://voxera_app:app-dev-only@127.0.0.1:5432/voxera_test \
+            VOXERA_MIGRATION_DATABASE_URL=postgresql+psycopg://voxera_owner:owner-dev-only@127.0.0.1:5432/voxera_test \
+            PYTHONPATH="$PWD" PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+            .venv/bin/python -m pytest -o addopts='' -p no:cacheprovider \
+            --confcutdir="$fixtures" -q "$fixtures/test_faq_session_race.py"
+          test "$(sql -d voxera_test -Atc "select to_regclass('public.faq_session_race_receipts') is null")" = t
+          echo "PASS: PostgreSQL $PG_MAJOR; actual logout and reviewer-session race in both DB lock orderings."
