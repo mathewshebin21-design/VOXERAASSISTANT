@@ -24,7 +24,10 @@ async function api(page, method, path, body) {
   }, [method, path, body]);
 }
 function need(result, code, checkpoint) {
-  assert.equal(result.status, code, checkpoint);
+  const schemaPaths = Array.isArray(result.json?.detail)
+    ? result.json.detail.map((x) => x.loc?.join(".")).filter(Boolean).join(",")
+    : "";
+  assert.equal(result.status, code, schemaPaths ? checkpoint + " (" + schemaPaths + ")" : checkpoint);
   return result.json;
 }
 async function signup(page, data) {
@@ -64,10 +67,13 @@ try {
   need(await api(first, "PUT", `${orgPath}/office-hours`, {
     intervals: [0, 1, 2, 3, 4, 5, 6].map((weekday) => ({ weekday, opens_at: "00:00", closes_at: "23:59" })),
   }), 200, "office hours");
-  for (const name of ["Synthetic meeting", "Synthetic follow-up"]) {
+  need(await api(first, "PUT", `${orgPath}/business-profile`, {
+    display_name: "Synthetic Clinic", address_line1: "12 High Street", city: "Leeds",
+  }), 200, "business profile");
+  for (const name of ["Skin fade", "Beard trim"]) {
     need(await api(first, "POST", `${orgPath}/services`, { name, duration_min: 30, price_from_pence: 2000 }), 201, "service");
   }
-  const agent = need(await api(first, "POST", `${orgPath}/agents`, { name: "Fixture", greeting: "Hello, this is an isolated Studio test." }), 201, "agent");
+  const agent = need(await api(first, "POST", `${orgPath}/agents`, { name: "Fixture", greeting: "Hello, you are speaking to an AI receptionist in an isolated Studio test." }), 201, "agent");
   const ip = need(await api(first, "POST", `${orgPath}/invitations`, { email: b.email, role: "admin" }), 201, "membership invitation, no delivery");
   assert.ok(ip.token, "local fixture invitation exposure not configured");
   const invite = new URL("/flow/invite", BASE);
