@@ -1,0 +1,86 @@
+name: VOXERA Desk notice paired browser and API
+on:
+  push:
+    branches: [codex/voxera-ci-only-db-20261203]
+    paths:
+      - .github/workflows/voxera-ci-desk-reassignment-paired.yml
+permissions:
+  contents: read
+jobs:
+  paired:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/codex/voxera-ci-only-db-20261203'
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    services:
+      fixture:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres-ci-only
+        ports: ['127.0.0.1:5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: ci-source
+          fetch-depth: 4
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: a1c8b33a03602f88ff82a224e6050f427f334641
+          path: pinned
+          persist-credentials: false
+      - name: Verify immutable 0016 source and test inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C pinned rev-parse HEAD)" = a1c8b33a03602f88ff82a224e6050f427f334641
+          git -C ci-source cat-file -e bfbaf0450a43d2b18571061889c75f4a1caf3d2b^{commit}
+          git -C ci-source diff --exit-code bfbaf0450a43d2b18571061889c75f4a1caf3d2b HEAD -- services/api apps/previews
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          for p in ("services/api/vercel.json", "apps/previews/vercel.json"):
+              assert json.loads((Path("ci-source") / p).read_text())["git"]["deploymentEnabled"]["codex/voxera-ci-only-db-20261203"] is False
+          for base in ("pinned", "pinned/services/api"):
+              assert not any(p.name != ".env.example" for p in Path(base).glob(".env*"))
+          PY
+          echo "3073a05e32a456bac2fbef9b0926bdbf47f9f2d78ba6da7f2c8d21c656c8a3de  ci-source/qa/desk-reassignment-notice/conftest.py" | sha256sum -c -
+          echo "5b9ce9dc269d5f544af472242203c198d5123fdf945fd8b90f2a9b1bfc05d06b  ci-source/qa/desk-reassignment-notice/test_notice.py" | sha256sum -c -
+          echo "7dea5e0bf67ab57168224bd91743246852f2216b4844f8206ca378e380368ce5  ci-source/qa/desk-reassignment-notice/notice.patch" | sha256sum -c -
+          patch="$PWD/ci-source/qa/desk-reassignment-notice/notice.patch"
+          git -C pinned apply --check --whitespace=error "$patch"
+          git -C pinned apply --whitespace=error "$patch"
+          diff -u <(printf '%s\n' apps/previews/src/app/flow/app/desk/page.tsx apps/previews/src/lib/live/api.ts services/api/app/routers/desk.py services/api/app/schemas.py) \
+            <(git -C pinned diff --name-only HEAD | LC_ALL=C sort)
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - name: Install public frozen dependencies and build both test entry points
+        shell: bash
+        run: |
+          set -euo pipefail
+          clean_home="$(mktemp -d "$RUNNER_TEMP/voxera-saas-home.XXXXXX")"
+          env -i PATH="$PATH" HOME="$clean_home" python3 -m venv "$RUNNER_TEMP/voxera-saas-uv"
+          env -i PATH="$PATH" HOME="$clean_home" PIP_CONFIG_FILE=/dev/null \
+            "$RUNNER_TEMP/voxera-saas-uv/bin/python" -m pip --isolated install \
+            --disable-pip-version-check --no-deps --only-binary=:all: 'uv==0.11.32'
+          (cd pinned/services/api; env -i PATH="$PATH" HOME="$clean_home" UV_NO_CONFIG=1 \
+            "$RUNNER_TEMP/voxera-saas-uv/bin/uv" sync --frozen --python 3.12)
+          (cd pinned/apps/previews; env -i HOME="$clean_home" PATH="$PATH" npm ci --no-audit --no-fund)
+          env -i HOME="$clean_home" PATH="$PATH" npm install --prefix "$RUNNER_TEMP/voxera-pw" \
+            --no-package-lock --no-save --no-audit --no-fund playwright@1.63.0
+          env -i HOME="$clean_home" PATH="$PATH" PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/voxera-browsers" \
+            "$RUNNER_TEMP/voxera-pw/node_modules/.bin/playwright" install --with-deps chromium
+          (cd pinned/apps/previews; env -i HOME="$clean_home" PATH="$PATH" \
+            VOXERA_API_URL=http://127.0.0.1:8000 NEXT_TELEMETRY_DISABLED=1 NODE_USE_ENV_PROXY=1 \
+            HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 NO_PROXY=localhost,127.0.0.1 npm run build)
+
+      - name: Run the actual Desk through the isolated browser and database
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "253a6e7d131f4de9ca5abd572bccf9e0cc7045b48cb7fae473b13d12911b865d  ci-source/qa/desk-reassignment-paired/paired.mjs" | sha256sum -c -
+          echo "fb8ebcd0873b445676b08b919830fb4a565ad093d2b321353e41ba24230eadb1  ci-source/qa/desk-reassignment-paired/rehearse.sh" | sha256sum -c -
+          bash ci-source/qa/desk-reassignment-paired/rehearse.sh
