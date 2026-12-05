@@ -1,0 +1,200 @@
+--- a/services/api/app/routers/desk.py
++++ b/services/api/app/routers/desk.py
+@@ -5,7 +5,7 @@
+ from typing import Annotated
+ 
+ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+-from sqlalchemy import func, select
++from sqlalchemy import String, and_, cast, func, select
+ 
+ from .. import audit, reception, staff_notifications
+ from ..deps import DB, OrgContext, client_meta, require
+@@ -222,15 +222,41 @@
+     return {row.case_id: row for row in rows}
+ 
+ 
++def _needs_reassignment(org_id: uuid.UUID):
++    """Advisory read only. Presence and notification status are not access."""
++    still_on_desk = select(Membership.user_id).where(
++        Membership.organization_id == org_id,
++        Membership.user_id == CallerMessage.assigned_to,
++        Membership.role.in_(reception.DESK_ROLES),
++    ).correlate(CallerMessage).exists()
++    acknowledged = select(AuditLog.id).where(
++        AuditLog.organization_id == org_id,
++        AuditLog.action == "case.staff_acknowledged",
++        AuditLog.target_type == "caller_message",
++        AuditLog.target_id == cast(CallerMessage.id, String),
++    ).correlate(CallerMessage).exists()
++    return and_(
++        CallerMessage.organization_id == org_id,
++        CallerMessage.urgent.is_(True),
++        CallerMessage.status.in_((CallerMessageStatus.new, CallerMessageStatus.in_progress)),
++        CallerMessage.assigned_to.is_not(None),
++        ~still_on_desk,
++        ~acknowledged,
++    )
++
++
+ def _out(
+     c: CallerMessage,
+     names: dict,
+     ack: AuditLog | None = None,
+     notification: StaffNotificationOutbox | None = None,
+     now: datetime | None = None,
++    *,
++    needs_reassignment: bool,
+ ) -> CaseOut:
+     o = CaseOut.model_validate(c)
+     o.assignee_name = names.get(c.assigned_to)
++    o.needs_reassignment = needs_reassignment and ack is None
+     if ack is not None:
+         o.staff_acknowledged_at = ack.created_at
+         o.staff_acknowledged_by = ack.actor_user_id
+@@ -260,7 +286,11 @@
+     ack = _staff_acknowledgements(db, c.organization_id, [c.id]).get(str(c.id))
+     notifications = _notification_rows(db, c.organization_id, [c.id])
+     names = _names(db, [c.assigned_to, *(n.author_id for n in notes), ack.actor_user_id if ack else None])
+-    d = CaseDetail(**_out(c, names, ack, notifications.get(c.id)).model_dump())
++    needs_reassignment = bool(db.scalar(
++        select(_needs_reassignment(c.organization_id))
++        .where(CallerMessage.id == c.id, CallerMessage.organization_id == c.organization_id)
++    ))
++    d = CaseDetail(**_out(c, names, ack, notifications.get(c.id), needs_reassignment=needs_reassignment).model_dump())
+     d.notes = [
+         CaseNoteOut(**CaseNoteOut.model_validate(n).model_dump() | {"author_name": names.get(n.author_id)})
+         for n in notes
+@@ -318,19 +348,28 @@
+     db: DB,
+     state: CallerMessageStatus | None = Query(None, alias="status"),
+     mine: bool = False,
++    needs_reassignment: bool = False,
+     limit: int = Query(100, ge=1, le=300),
+ ) -> list[CaseOut]:
+-    q = select(CallerMessage).where(CallerMessage.organization_id == ctx.org_id)
++    attention = _needs_reassignment(ctx.org_id)
++    q = select(CallerMessage, attention).where(CallerMessage.organization_id == ctx.org_id)
++    if needs_reassignment:
++        q = q.where(attention)
+     if state:
+         q = q.where(CallerMessage.status == state)
+     if mine:
+         q = q.where(CallerMessage.assigned_to == ctx.user.id)
+-    rows = list(db.scalars(q.order_by(CallerMessage.urgent.desc(), CallerMessage.created_at.desc()).limit(limit)))
++    pairs = db.execute(q.order_by(CallerMessage.urgent.desc(), CallerMessage.created_at.desc()).limit(limit)).all()
++    rows = [case for case, _ in pairs]
+     acks = _staff_acknowledgements(db, ctx.org_id, [c.id for c in rows])
+     notifications = _notification_rows(db, ctx.org_id, [c.id for c in rows])
+     names = _names(db, [*(c.assigned_to for c in rows), *(a.actor_user_id for a in acks.values())])
+     now = datetime.now(UTC)
+-    return [_out(c, names, acks.get(str(c.id)), notifications.get(c.id), now) for c in rows]
++    result = [
++        _out(c, names, acks.get(str(c.id)), notifications.get(c.id), now, needs_reassignment=flag)
++        for c, flag in pairs
++    ]
++    return [c for c in result if c.needs_reassignment] if needs_reassignment else result
+ 
+ 
+ @router.post("/cases", response_model=CaseDetail, status_code=status.HTTP_201_CREATED)
+--- a/services/api/app/schemas.py
++++ b/services/api/app/schemas.py
+@@ -455,6 +455,7 @@
+     staff_acknowledged_by: uuid.UUID | None = None
+     staff_acknowledged_by_name: str | None = None
+     notification: CaseNotificationOut | None = None
++    needs_reassignment: bool = False
+     resolution: str | None
+     resolved_at: datetime | None
+     resolved_by: uuid.UUID | None
+--- a/apps/previews/src/app/flow/app/desk/page.tsx
++++ b/apps/previews/src/app/flow/app/desk/page.tsx
+@@ -26,6 +26,7 @@
+ };
+ const TABS = [
+   { id: "queue", label: "Queue", q: "status=new" },
++  { id: "attention", label: "Needs reassignment", q: "needs_reassignment=true" },
+   { id: "mine", label: "Mine", q: "status=in_progress&mine=true" },
+   { id: "open", label: "All open", q: "status=in_progress" },
+   { id: "resolved", label: "Resolved", q: "status=resolved&limit=50" },
+@@ -55,7 +56,7 @@
+     </>
+   );
+   if (!PERMS[active.role].desk) return <><Heading kicker="Staff desk" title="Staff desk" /><Notice>Your role ({active.role}) can’t work the desk. Ask an owner to make you Staff or Manager.</Notice></>;
+-  return <Desk orgId={active.organization.id} />;
++  return <Desk key={active.organization.id} orgId={active.organization.id} />;
+ }
+ 
+ function Desk({ orgId }: { orgId: string }) {
+@@ -67,10 +68,12 @@
+   const team = usePolled<DeskMember[]>(`${base}/desk/team`);
+   const cases = usePolled<DeskCase[]>(`${base}/cases?${TABS.find((t) => t.id === tab)!.q}`);
+   const queue = usePolled<DeskCase[]>(`${base}/cases?status=new`);
++  const attention = usePolled<DeskCase[]>(`${base}/cases?needs_reassignment=true&limit=1`);
++  const casesToShow = tab === "attention" ? cases.data?.filter((c) => c.needs_reassignment === true) : cases.data;
+   const mine = team.data?.find((m) => m.user_id === me?.id);
+ 
+   const act = async (fn: () => Promise<unknown>, ok?: string) => {
+-    try { await fn(); if (ok) setMsg({ kind: "ok", text: ok }); await Promise.all([team.reload(), cases.reload(), queue.reload()]); }
++    try { await fn(); if (ok) setMsg({ kind: "ok", text: ok }); await Promise.all([team.reload(), cases.reload(), queue.reload(), attention.reload()]); }
+     catch (e) { setMsg({ kind: "error", text: e instanceof ApiError ? e.detail : "Something went wrong" }); await cases.reload(); }
+   };
+   const setPresence = (s: DeskStatus) => act(() => api(`${base}/desk/presence`, { method: "PUT", body: { status: s } }), `You're ${s}`);
+@@ -87,6 +90,11 @@
+         </div>
+       </Heading>
+       {msg && <div className="mb-3"><Notice kind={msg.kind}>{msg.text}</Notice></div>}
++      {attention.data?.some((c) => c.needs_reassignment === true) && (
++        <div className="mb-3" role="status" data-testid="desk-reassignment-warning">
++          <Notice>At least one urgent case is still assigned to someone without Desk access. Open Needs reassignment to review it.</Notice>
++        </div>
++      )}
+       {mine?.status !== "available" && <div className="mb-3"><Notice>You won’t receive transferred calls until you’re <b>available</b>. Everyone available shares the load: each new transfer goes to whoever has the fewest open cases.</Notice></div>}
+ 
+       <div className="grid grid-cols-1 gap-4 xl:grid-cols-[1.6fr_1fr]">
+@@ -100,8 +108,8 @@
+             <span className="ml-auto font-mono text-[10px] text-flw-mute">updates every {POLL_MS / 1000}s</span>
+           </div>
+           <ul className="divide-y divide-flw-line/60" data-testid="case-list">
+-            {cases.data?.length === 0 && <li className="p-6 text-center text-sm text-flw-mute">{tab === "queue" ? "Nothing waiting. New messages and transfers appear here." : "Nothing here."}</li>}
+-            {cases.data?.map((c) => {
++            {casesToShow?.length === 0 && <li className="p-6 text-center text-sm text-flw-mute">{tab === "queue" ? "Nothing waiting. New messages and transfers appear here." : "Nothing here."}</li>}
++            {casesToShow?.map((c) => {
+               const k = KIND[c.kind];
+               return (
+                 <li key={c.id} className={clsx("flex items-start gap-3 p-3", selected === c.id && "bg-flw-violet/10")}>
+@@ -115,6 +123,7 @@
+                        {c.staff_acknowledged_at ? <Chip tone="lime">Staff acknowledged</Chip> : <Chip tone="amber">Awaiting staff acknowledgement</Chip>}
+                        {c.notification && <Chip tone="amber">{DELIVERY_LABEL[c.notification.state]}</Chip>}
+                        {c.notification?.needs_staff_review && <Chip tone="pink"><AlertTriangle size={10} /> Staff review needed</Chip>}
++                      {c.needs_reassignment === true && <Chip tone="pink">Needs reassignment</Chip>}
+                     </div>
+                     <p className="mt-0.5 line-clamp-2 text-sm text-flw-mute">{c.summary}</p>
+                     <div className="mt-1 font-mono text-[10px] text-flw-mute">{fmtWhen(c.created_at)}{c.assignee_name && <> · with {c.assignee_name}</>}{c.source === "ai_receptionist" && <> · from the AI receptionist</>}</div>
+@@ -193,9 +202,17 @@
+           </div>
+         )}
+         {d.reason && <p className="text-xs text-flw-mute">Why it came to a person: {d.reason}</p>}
++        {d.needs_reassignment === true && (
++          <p className="text-xs text-flw-pink" data-testid="case-reassignment-warning">
++            The assigned employee no longer has Desk access. Choose another employee or return the case to the queue. Nobody is reassigned automatically.
++          </p>
++        )}
+         <label className="flex items-center gap-2 text-xs text-flw-mute"><UserRound size={13} /> Assigned to
+           <select aria-label="Assign case" className={finputAuto} value={d.assigned_to ?? ""} onChange={(e) => void run(() => api(`${base}/cases/${id}/assign`, { method: "POST", body: { user_id: e.target.value || null } }), "Reassigned")}>
+             <option value="">Nobody (back to the queue)</option>
++            {d.assigned_to !== null && !team.some((m) => m.user_id === d.assigned_to) && (
++              <option value={d.assigned_to} disabled>Current assignee is not in the Desk list</option>
++            )}
+             {team.map((m) => <option key={m.user_id} value={m.user_id}>{m.full_name} · {m.status}</option>)}
+           </select>
+         </label>
+--- a/apps/previews/src/lib/live/api.ts
++++ b/apps/previews/src/lib/live/api.ts
+@@ -85,6 +85,7 @@
+   urgent: boolean; status: CaseStatus; source: string; assigned_to: string | null; assignee_name: string | null; assigned_at: string | null;
+   staff_acknowledged_at: string | null; staff_acknowledged_by: string | null; staff_acknowledged_by_name: string | null;
+   notification: DeskNotification | null;
++  needs_reassignment?: boolean;
+   resolution: string | null; resolved_at: string | null; resolved_by: string | null; created_at: string; updated_at: string; notes?: CaseNote[];
+ }
+ export interface DeskMember { user_id: string; full_name: string; role: Role; status: DeskStatus; status_since: string | null; open_cases: number }
